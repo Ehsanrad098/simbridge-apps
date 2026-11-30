@@ -54,6 +54,7 @@ final class VoiceDuplexEngine {
     private var engine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
     private var converter: AVAudioConverter?
+    private var lastConverterSourceFormat: AVAudioFormat?
     private let audioQueue = DispatchQueue(label: "com.simbridge.client.voice", qos: .userInteractive)
 
     private let playbackFormat = AVAudioFormat(
@@ -91,6 +92,8 @@ final class VoiceDuplexEngine {
             stopInternal()
         }
 
+        RingtonePlayer.shared.stopRinging()
+
         let session = AVAudioSession.sharedInstance()
         var opts: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP, .mixWithOthers]
         if useIphoneSpeaker {
@@ -103,9 +106,13 @@ final class VoiceDuplexEngine {
             try? session.overrideOutputAudioPort(.speaker)
         }
 
-        // First try with hardware VoiceProcessing AEC; if hardware/CallKit rejects it, retry without VP
+        // Try with VoiceProcessing first, then fallback without VoiceProcessing
         if !tryBootAudioEngine(enableVoiceProcessing: true) {
-            _ = tryBootAudioEngine(enableVoiceProcessing: false)
+            if !tryBootAudioEngine(enableVoiceProcessing: false) {
+                try? session.setCategory(.playAndRecord, mode: .default, options: opts)
+                try? session.setActive(true)
+                _ = tryBootAudioEngine(enableVoiceProcessing: false)
+            }
         }
     }
 
@@ -123,28 +130,13 @@ final class VoiceDuplexEngine {
             audioEngine.connect(player, to: audioEngine.mainMixerNode, format: playFmt)
         }
 
-        let hwFormat = input.outputFormat(forBus: 0)
-        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0, let outFmt = targetMicFormat else {
-            return false
-        }
+        lastConverterSourceFormat = nil
+        converter = nil
 
-        let monoHwFormat = AVAudioFormat(
-            commonFormat: .pcmFormatFloat32,
-            sampleRate: hwFormat.sampleRate,
-            channels: 1,
-            interleaved: false
-        )
-
-        let sourceFmt = (hwFormat.channelCount == 1) ? hwFormat : (monoHwFormat ?? hwFormat)
-        guard let conv = AVAudioConverter(from: sourceFmt, to: outFmt) else {
-            return false
-        }
-        self.converter = conv
-
-        input.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
-            guard let self = self, self.isRunning, !self.isMicMuted, let conv = self.converter else { return }
-            let monoBuffer = self.toMonoIfNeeded(buffer, monoFormat: monoHwFormat)
-            self.convertAndSendMicBuffer(monoBuffer, converter: conv, outFormat: outFmt)
+        // Pass format: nil so AVAudioEngine picks the node's exact active format (prevents -50 / zero-frame failures)
+        input.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+            guard let self = self, self.isRunning, !self.isMicMuted, let outFmt = self.targetMicFormat else { return }
+            self.processCapturedTapBuffer(buffer, outFormat: outFmt)
         }
 
         audioEngine.prepare()
@@ -211,6 +203,28 @@ final class VoiceDuplexEngine {
                 self?.onStatsChanged?(rx, tx)
             }
         }
+    }
+
+    private func processCapturedTapBuffer(_ buffer: AVAudioPCMBuffer, outFormat: AVAudioFormat) {
+        let monoFmt: AVAudioFormat?
+        if buffer.format.channelCount > 1 {
+            monoFmt = AVAudioFormat(
+                commonFormat: .pcmFormatFloat32,
+                sampleRate: buffer.format.sampleRate,
+                channels: 1,
+                interleaved: false
+            )
+        } else {
+            monoFmt = nil
+        }
+
+        let monoBuffer = toMonoIfNeeded(buffer, monoFormat: monoFmt)
+        if converter == nil || lastConverterSourceFormat != monoBuffer.format {
+            converter = AVAudioConverter(from: monoBuffer.format, to: outFormat)
+            lastConverterSourceFormat = monoBuffer.format
+        }
+        guard let conv = converter else { return }
+        convertAndSendMicBuffer(monoBuffer, converter: conv, outFormat: outFormat)
     }
 
     private func toMonoIfNeeded(_ buffer: AVAudioPCMBuffer, monoFormat: AVAudioFormat?) -> AVAudioPCMBuffer {

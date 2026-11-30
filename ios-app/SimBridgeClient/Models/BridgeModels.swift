@@ -6,6 +6,7 @@ enum BridgeUUIDs {
     static let eventNotify = CBUUID(string: "7B4A1001-9F2C-4E81-B5D0-31E8A9C00001")
     static let commandWrite = CBUUID(string: "7B4A1002-9F2C-4E81-B5D0-31E8A9C00001")
     static let l2capPsm = CBUUID(string: "7B4A1003-9F2C-4E81-B5D0-31E8A9C00001")
+    static let hostInfo = CBUUID(string: "7B4A1004-9F2C-4E81-B5D0-31E8A9C00001")
     static let bonjourType = "_simbridge._tcp"
     static let defaultPort: Int = 8765
     static let l2capMagic: UInt8 = 0xA5

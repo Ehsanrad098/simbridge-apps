@@ -10,12 +10,17 @@ final class BleCentralService: NSObject, CBCentralManagerDelegate, CBPeripheralD
     private let l2capQueue = DispatchQueue(label: "com.simbridge.client.l2cap", qos: .userInteractive)
     private var inboundL2capBuffer = Data()
 
+    // Sequential acknowledged BLE write queue so packets never drop or exceed 20-byte limit
+    private var writeQueue: [Data] = []
+    private var isWriting: Bool = false
+
     private let chunkCodec = BleChunkCodec()
     private var currentPin: String = "1234"
 
     var onStateChanged: ((Bool, String) -> Void)?
     var onJsonReceived: (([String: Any]) -> Void)?
     var onAudioMuLawReceived: ((Data) -> Void)?
+    var onHostInfoDiscovered: ((String, Int) -> Void)?
 
     func startScanning(pin: String) {
         self.currentPin = DigitNormalizer.normalize(pin)
@@ -51,6 +56,8 @@ final class BleCentralService: NSObject, CBCentralManagerDelegate, CBPeripheralD
 
     func stop() {
         closeL2capChannel()
+        writeQueue.removeAll()
+        isWriting = false
         centralManager?.stopScan()
         if let p = connectedPeripheral {
             centralManager?.cancelPeripheralConnection(p)
@@ -72,21 +79,30 @@ final class BleCentralService: NSObject, CBCentralManagerDelegate, CBPeripheralD
     func sendJson(_ dict: [String: Any]) {
         guard let peripheral = connectedPeripheral,
               peripheral.state == .connected,
-              let cmdChar = commandChar,
+              commandChar != nil,
               let data = try? JSONSerialization.data(withJSONObject: dict),
               let jsonStr = String(data: data, encoding: .utf8) else {
             return
         }
 
-        let maxWrite = max(20, min(peripheral.maximumWriteValueLength(for: .withResponse) - 4, 160))
+        // Match chunk size strictly to .withResponse limit so CoreBluetooth never drops packets!
+        let maxWrite = max(16, min(peripheral.maximumWriteValueLength(for: .withResponse) - 4, 150))
         let packets = chunkCodec.encode(jsonString: jsonStr, maxPayloadBytes: maxWrite)
-        let writeType: CBCharacteristicWriteType = cmdChar.properties.contains(.writeWithoutResponse)
-            ? .withoutResponse
-            : .withResponse
+        writeQueue.append(contentsOf: packets)
+        drainWriteQueue()
+    }
 
-        for pkt in packets {
-            peripheral.writeValue(pkt, for: cmdChar, type: writeType)
+    private func drainWriteQueue() {
+        guard !isWriting,
+              let peripheral = connectedPeripheral,
+              peripheral.state == .connected,
+              let cmdChar = commandChar,
+              !writeQueue.isEmpty else {
+            return
         }
+        isWriting = true
+        let nextPacket = writeQueue.removeFirst()
+        peripheral.writeValue(nextPacket, for: cmdChar, type: .withResponse)
     }
 
     func sendAudioMuLaw(_ mulaw: Data) {
@@ -180,6 +196,8 @@ final class BleCentralService: NSObject, CBCentralManagerDelegate, CBPeripheralD
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         closeL2capChannel()
+        writeQueue.removeAll()
+        isWriting = false
         eventChar = nil
         commandChar = nil
         onStateChanged?(false, "بلوتوث قطع شد (در انتظار بازگشت...)")
@@ -194,7 +212,7 @@ final class BleCentralService: NSObject, CBCentralManagerDelegate, CBPeripheralD
         guard let services = peripheral.services else { return }
         for svc in services where svc.uuid == BridgeUUIDs.service {
             peripheral.discoverCharacteristics(
-                [BridgeUUIDs.eventNotify, BridgeUUIDs.commandWrite, BridgeUUIDs.l2capPsm],
+                [BridgeUUIDs.eventNotify, BridgeUUIDs.commandWrite, BridgeUUIDs.l2capPsm, BridgeUUIDs.hostInfo],
                 for: svc
             )
         }
@@ -208,7 +226,7 @@ final class BleCentralService: NSObject, CBCentralManagerDelegate, CBPeripheralD
                 peripheral.setNotifyValue(true, for: ch)
             } else if ch.uuid == BridgeUUIDs.commandWrite {
                 commandChar = ch
-            } else if ch.uuid == BridgeUUIDs.l2capPsm {
+            } else if ch.uuid == BridgeUUIDs.l2capPsm || ch.uuid == BridgeUUIDs.hostInfo {
                 peripheral.readValue(for: ch)
             }
         }
@@ -218,12 +236,30 @@ final class BleCentralService: NSObject, CBCentralManagerDelegate, CBPeripheralD
         }
     }
 
+    func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        isWriting = false
+        drainWriteQueue()
+    }
+
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         if characteristic.uuid == BridgeUUIDs.l2capPsm {
             if let data = characteristic.value, data.count >= 2 {
                 let psm = UInt16(data[data.startIndex]) | (UInt16(data[data.startIndex + 1]) << 8)
                 if psm > 0 {
                     peripheral.openL2CAPChannel(CBL2CAPPSM(psm))
+                }
+            }
+            return
+        }
+
+        if characteristic.uuid == BridgeUUIDs.hostInfo {
+            if let data = characteristic.value,
+               let text = String(data: data, encoding: .utf8) {
+                let parts = text.split(separator: ":")
+                if parts.count == 2,
+                   let port = Int(parts[1]),
+                   parts[0] != "0.0.0.0" {
+                    onHostInfoDiscovered?(String(parts[0]), port)
                 }
             }
             return

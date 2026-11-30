@@ -20,6 +20,7 @@ import android.bluetooth.le.BluetoothLeAdvertiser
 import android.content.Context
 import android.os.Build
 import android.os.ParcelUuid
+import com.simbridge.host.network.WifiWebSocketServer
 import com.simbridge.host.protocol.BleChunker
 import com.simbridge.host.protocol.CommandDispatcher
 import com.simbridge.host.protocol.ProtocolConstants
@@ -125,12 +126,16 @@ class BleGattBridgeServer(
             offset: Int,
             characteristic: BluetoothGattCharacteristic
         ) {
-            val payload = if (characteristic.uuid == ProtocolConstants.BLE_L2CAP_PSM_CHAR_UUID) {
-                l2capAudioServer.getPsmLittleEndianBytes()
-            } else {
-                ByteArray(0)
+            val payload = when (characteristic.uuid) {
+                ProtocolConstants.BLE_L2CAP_PSM_CHAR_UUID -> l2capAudioServer.getPsmLittleEndianBytes()
+                ProtocolConstants.BLE_HOST_INFO_CHAR_UUID -> {
+                    val ip = WifiWebSocketServer.detectBestLocalIpv4()
+                    "$ip:${ProtocolConstants.DEFAULT_PORT}".toByteArray(Charsets.UTF_8)
+                }
+                else -> ByteArray(0)
             }
-            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, payload)
+            val sliced = if (offset in payload.indices) payload.copyOfRange(offset, payload.size) else ByteArray(0)
+            gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, sliced)
         }
 
         override fun onCharacteristicWriteRequest(
@@ -223,11 +228,18 @@ class BleGattBridgeServer(
                 BluetoothGattCharacteristic.PERMISSION_READ
             )
 
+            val hostInfoChar = BluetoothGattCharacteristic(
+                ProtocolConstants.BLE_HOST_INFO_CHAR_UUID,
+                BluetoothGattCharacteristic.PROPERTY_READ,
+                BluetoothGattCharacteristic.PERMISSION_READ
+            )
+
             l2capAudioServer.start(adapter)
 
             service.addCharacteristic(eventChar)
             service.addCharacteristic(commandChar)
             service.addCharacteristic(l2capPsmChar)
+            service.addCharacteristic(hostInfoChar)
             server.addService(service)
 
             gattServer = server

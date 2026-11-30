@@ -189,20 +189,33 @@ object CallController {
             BridgeEventBus.addLog("پاسخ تماس از طریق InCallService انجام شد")
             return true
         }
-        if (!ContactsAndHistoryHelper.hasPermission(context, Manifest.permission.ANSWER_PHONE_CALLS)) {
+        var ok = false
+        if (ContactsAndHistoryHelper.hasPermission(context, Manifest.permission.ANSWER_PHONE_CALLS)) {
+            try {
+                val telecom = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
+                @Suppress("DEPRECATION")
+                telecom.acceptRingingCall()
+                ok = true
+                BridgeEventBus.addLog("تماس ورودی از راه دور پاسخ داده شد")
+            } catch (e: Exception) {
+                BridgeEventBus.addLog("خطا در acceptRingingCall: ${e.message}")
+            }
+        } else {
             BridgeEventBus.addLog("خطا: مجوز ANSWER_PHONE_CALLS داده نشده است")
-            return false
         }
-        return try {
-            val telecom = context.getSystemService(Context.TELECOM_SERVICE) as TelecomManager
-            @Suppress("DEPRECATION")
-            telecom.acceptRingingCall()
-            BridgeEventBus.addLog("تماس ورودی از راه دور پاسخ داده شد")
-            true
-        } catch (e: Exception) {
-            BridgeEventBus.addLog("خطا در پاسخ تماس: ${e.message}")
-            false
+
+        // OEM fallback (Xiaomi/Samsung): simulate headset hook key press to accept ringing call
+        if (!ok) {
+            try {
+                val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                am.dispatchMediaKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_HEADSETHOOK))
+                am.dispatchMediaKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_HEADSETHOOK))
+                ok = true
+                BridgeEventBus.addLog("تلاش پاسخ تماس با کلید هندزفری")
+            } catch (_: Exception) {
+            }
         }
+        return ok
     }
 
     @SuppressLint("MissingPermission")
@@ -339,6 +352,7 @@ object CallController {
             @Suppress("DEPRECATION")
             audioManager.isSpeakerphoneOn = enabled
             speakerEnabled = enabled
+            BridgeEventBus.addLog("بلندگو اندروید: ${if (enabled) "روشن" else "خاموش"}")
             BridgeEventBus.emitToClients(getCurrentStateJson())
         } catch (e: Exception) {
             BridgeEventBus.addLog("خطا در تغییر اسپیکر: ${e.message}")

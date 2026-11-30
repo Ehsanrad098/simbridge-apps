@@ -55,4 +55,5 @@ targets:
       - sdk: CallKit.framework
       - sdk: CoreBluetooth.framework
       - sdk: AVFoundation.framework
+      - sdk: AudioToolbox.framework
       - sdk: UserNotifications.framework

@@ -98,6 +98,19 @@ final class BridgeCoordinator: ObservableObject {
             }
         }
 
+        bleService.onHostInfoDiscovered = { [weak self] ip, port in
+            Task { @MainActor in
+                guard let self = self else { return }
+                let changed = (self.hostIp != ip || self.hostPort != port)
+                if changed || !self.wifiConnected {
+                    self.hostIp = ip
+                    self.hostPort = port
+                    self.saveSettings()
+                    self.wifiService.connect(host: ip, port: port, pin: self.pin)
+                }
+            }
+        }
+
         bleService.onJsonReceived = { [weak self] dict in
             Task { @MainActor in
                 guard let self = self else { return }
@@ -307,11 +320,13 @@ final class BridgeCoordinator: ObservableObject {
     }
 
     func answerCall() {
+        RingtonePlayer.shared.stopRinging()
         callKit.answerFromAppIfPending()
         sendCommand(["type": "call_action", "action": "answer"])
     }
 
     func hangupCall() {
+        RingtonePlayer.shared.stopRinging()
         sendCommand(["type": "call_action", "action": "hangup"])
         callKit.forceEndFromApp()
         voiceEngine.stop()
@@ -321,10 +336,11 @@ final class BridgeCoordinator: ObservableObject {
     }
 
     func toggleSpeaker() {
+        activeCall.speaker.toggle()
         sendCommand([
             "type": "call_action",
             "action": "speaker",
-            "enabled": !activeCall.speaker
+            "enabled": activeCall.speaker
         ])
     }
 
@@ -360,6 +376,7 @@ final class BridgeCoordinator: ObservableObject {
 
     func toggleAmbientAudioStream() {
         let next = !activeCall.audioStream
+        activeCall.audioStream = next
         if next {
             voiceEngine.start(useIphoneSpeaker: iphoneSpeakerOn)
         } else {
@@ -545,6 +562,12 @@ final class BridgeCoordinator: ObservableObject {
 
         activeCall = model
         callKit.handleRemoteCallState(model)
+
+        if state == "ringing" {
+            RingtonePlayer.shared.startRinging()
+        } else {
+            RingtonePlayer.shared.stopRinging()
+        }
 
         if state == "active" && audioOn {
             voiceEngine.start(useIphoneSpeaker: iphoneSpeakerOn)
