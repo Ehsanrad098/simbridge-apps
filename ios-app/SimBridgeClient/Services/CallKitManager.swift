@@ -7,6 +7,7 @@ final class CallKitManager: NSObject, CXProviderDelegate {
     private let callController = CXCallController()
     private var activeUUID: UUID?
     private var activeServerCallId: String?
+    private var isOutgoingCall: Bool = false
 
     var onAnswerCall: (() -> Void)?
     var onEndCall: (() -> Void)?
@@ -34,9 +35,14 @@ final class CallKitManager: NSObject, CXProviderDelegate {
             if activeServerCallId == call.callId, activeUUID != nil {
                 return
             }
+            // Clear any stale previous call before reporting new incoming call
+            if let old = activeUUID {
+                provider.reportCall(with: old, endedAt: Date(), reason: .remoteEnded)
+            }
             let uuid = UUID(uuidString: call.callId) ?? UUID()
             activeUUID = uuid
             activeServerCallId = call.callId
+            isOutgoingCall = false
 
             let update = CXCallUpdate()
             let handleValue = call.number.isEmpty ? "SimBridge" : call.number
@@ -56,6 +62,7 @@ final class CallKitManager: NSObject, CXProviderDelegate {
                 let uuid = UUID(uuidString: call.callId) ?? UUID()
                 activeUUID = uuid
                 activeServerCallId = call.callId
+                isOutgoingCall = true
                 let handle = CXHandle(type: .phoneNumber, value: call.number.isEmpty ? "Unknown" : call.number)
                 let startAction = CXStartCallAction(call: uuid, handle: handle)
                 startAction.contactIdentifier = call.displayTitle
@@ -65,16 +72,18 @@ final class CallKitManager: NSObject, CXProviderDelegate {
             }
 
         case "active":
-            if let uuid = activeUUID {
+            // Only report outgoing connection to CallKit for outgoing calls
+            if isOutgoingCall, let uuid = activeUUID {
                 provider.reportOutgoingCall(with: uuid, connectedAt: Date())
             }
 
         case "ended", "idle":
             if let uuid = activeUUID {
                 provider.reportCall(with: uuid, endedAt: Date(), reason: .remoteEnded)
-                activeUUID = nil
-                activeServerCallId = nil
             }
+            activeUUID = nil
+            activeServerCallId = nil
+            isOutgoingCall = false
 
         default:
             break
@@ -82,10 +91,22 @@ final class CallKitManager: NSObject, CXProviderDelegate {
     }
 
     func answerFromAppIfPending() {
-        guard let uuid = activeUUID else { return }
+        guard let uuid = activeUUID, !isOutgoingCall else { return }
         let ans = CXAnswerCallAction(call: uuid)
         let tx = CXTransaction(action: ans)
         callController.request(tx) { _ in }
+    }
+
+    func forceEndFromApp() {
+        guard let uuid = activeUUID else { return }
+        let endAction = CXEndCallAction(call: uuid)
+        let tx = CXTransaction(action: endAction)
+        callController.request(tx) { [weak self] _ in
+            self?.provider.reportCall(with: uuid, endedAt: Date(), reason: .remoteEnded)
+        }
+        activeUUID = nil
+        activeServerCallId = nil
+        isOutgoingCall = false
     }
 
     // MARK: - CXProviderDelegate
@@ -93,6 +114,7 @@ final class CallKitManager: NSObject, CXProviderDelegate {
     func providerDidReset(_ provider: CXProvider) {
         activeUUID = nil
         activeServerCallId = nil
+        isOutgoingCall = false
     }
 
     func provider(_ provider: CXProvider, perform action: CXAnswerCallAction) {
@@ -107,6 +129,7 @@ final class CallKitManager: NSObject, CXProviderDelegate {
         }
         activeUUID = nil
         activeServerCallId = nil
+        isOutgoingCall = false
         action.fulfill()
     }
 

@@ -29,6 +29,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.NetworkInterface
@@ -46,7 +48,7 @@ class WifiWebSocketServer(
     private var nsdManager: NsdManager? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
 
-    private val authenticatedSessions = ConcurrentHashMap.newKeySet<DefaultWebSocketServerSession>()
+    private val sessionLocks = ConcurrentHashMap<DefaultWebSocketServerSession, Mutex>()
 
     fun start() {
         if (engine != null) return
@@ -68,7 +70,7 @@ class WifiWebSocketServer(
                     call.respondText(
                         JSONObject()
                             .put("service", "SimBridge")
-                            .put("version", "1.0.0")
+                            .put("version", "2.0.0")
                             .toString(),
                         ContentType.Application.Json,
                         HttpStatusCode.OK
@@ -77,15 +79,16 @@ class WifiWebSocketServer(
 
                 webSocket("/ws") {
                     var authed = false
+                    val writeMutex = Mutex()
                     val queryPin = call.request.queryParameters["pin"]
                         ?.let { OtpExtractor.normalizeDigits(it.trim()) }
 
                     if (!queryPin.isNullOrEmpty() && queryPin == pinProvider()) {
                         authed = true
-                        authenticatedSessions.add(this)
+                        sessionLocks[this] = writeMutex
                         updateClientCount()
                         BridgeEventBus.addLog("اتصال جدید از طریق وای‌فای/هات‌اسپات برقرار شد")
-                        send(CommandDispatcher.buildDeviceStatusJson(context, "auth_result").toString())
+                        sendSafe(this, writeMutex, CommandDispatcher.buildDeviceStatusJson(context, "auth_result").toString())
                     }
 
                     try {
@@ -98,6 +101,11 @@ class WifiWebSocketServer(
                                     null
                                 } ?: continue
 
+                                // Avoid double auth_result if queryPin already authenticated this socket
+                                if (authed && json.optString("type") == "auth") {
+                                    continue
+                                }
+
                                 val reply = CommandDispatcher.handleClientMessage(
                                     context = context,
                                     msg = json,
@@ -106,19 +114,19 @@ class WifiWebSocketServer(
                                     isBleTransport = false,
                                     onAuthenticated = {
                                         authed = true
-                                        authenticatedSessions.add(this)
+                                        sessionLocks[this] = writeMutex
                                         updateClientCount()
                                         BridgeEventBus.addLog("آیفون از طریق وای‌فای احراز هویت شد")
                                     }
                                 )
                                 if (reply != null) {
-                                    send(reply.toString())
+                                    sendSafe(this, writeMutex, reply.toString())
                                 }
                             }
                         }
                     } catch (_: Exception) {
                     } finally {
-                        if (authenticatedSessions.remove(this)) {
+                        if (sessionLocks.remove(this) != null) {
                             updateClientCount()
                             BridgeEventBus.addLog("یک کلاینت وای‌فای قطع شد")
                         }
@@ -141,18 +149,32 @@ class WifiWebSocketServer(
         }
     }
 
+    private suspend fun sendSafe(
+        session: DefaultWebSocketServerSession,
+        mutex: Mutex,
+        text: String
+    ): Boolean {
+        return try {
+            mutex.withLock {
+                session.send(text)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     suspend fun broadcast(event: JSONObject) {
+        if (sessionLocks.isEmpty()) return
         val text = event.toString()
         val dead = ArrayList<DefaultWebSocketServerSession>()
-        for (session in authenticatedSessions) {
-            try {
-                session.send(text)
-            } catch (_: Exception) {
+        for ((session, mutex) in sessionLocks) {
+            if (!sendSafe(session, mutex, text)) {
                 dead.add(session)
             }
         }
         if (dead.isNotEmpty()) {
-            authenticatedSessions.removeAll(dead.toSet())
+            dead.forEach { sessionLocks.remove(it) }
             updateClientCount()
         }
     }
@@ -164,7 +186,7 @@ class WifiWebSocketServer(
 
     fun stop() {
         unregisterMdnsService()
-        authenticatedSessions.clear()
+        sessionLocks.clear()
         updateClientCount()
         try {
             engine?.stop(500, 1000)
@@ -174,7 +196,7 @@ class WifiWebSocketServer(
     }
 
     private fun updateClientCount() {
-        BridgeEventBus.updateUi { it.copy(wifiClients = authenticatedSessions.size) }
+        BridgeEventBus.updateUi { it.copy(wifiClients = sessionLocks.size) }
     }
 
     private fun loadWebAsset(assetPath: String): String {
@@ -218,10 +240,6 @@ class WifiWebSocketServer(
     }
 
     companion object {
-        /**
-         * Detects the best IPv4 address across Wi-Fi client interfaces AND Android Mobile Hotspot interfaces
-         * (e.g., ap0, swlan0, wlan1, rndis0, 192.168.43.1, 192.168.215.1).
-         */
         fun detectBestLocalIpv4(): String {
             return try {
                 val candidates = ArrayList<Pair<Int, String>>()

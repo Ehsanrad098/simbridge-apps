@@ -32,7 +32,23 @@ struct RootTabView: View {
                     .tag(3)
             }
 
-            if coordinator.activeCall.state != "idle" && coordinator.activeCall.state != "ended" && !coordinator.showCallSheet {
+            if let err = coordinator.lastError, !err.isEmpty {
+                HStack {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                    Text(err)
+                        .font(.caption.bold())
+                        .lineLimit(2)
+                    Spacer()
+                    Button("بستن") {
+                        coordinator.lastError = nil
+                    }
+                    .font(.caption.bold())
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(Color.red.opacity(0.92))
+                .foregroundColor(.white)
+            } else if coordinator.activeCall.state != "idle" && coordinator.activeCall.state != "ended" && !coordinator.showCallSheet {
                 Button {
                     coordinator.showCallSheet = true
                 } label: {

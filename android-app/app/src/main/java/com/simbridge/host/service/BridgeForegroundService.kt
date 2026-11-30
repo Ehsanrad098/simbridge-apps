@@ -1,5 +1,7 @@
 package com.simbridge.host.service
 
+import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -12,12 +14,18 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.telephony.PhoneStateListener
+import android.telephony.TelephonyCallback
+import android.telephony.TelephonyManager
 import androidx.core.app.NotificationCompat
 import com.simbridge.host.R
 import com.simbridge.host.ble.BleGattBridgeServer
 import com.simbridge.host.network.WifiWebSocketServer
 import com.simbridge.host.protocol.CommandDispatcher
 import com.simbridge.host.protocol.ProtocolConstants
+import com.simbridge.host.telephony.CallController
+import com.simbridge.host.telephony.ContactsAndHistoryHelper
+import com.simbridge.host.telephony.SmsContentObserver
 import com.simbridge.host.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +42,11 @@ class BridgeForegroundService : Service() {
     private var bleServer: BleGattBridgeServer? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var smsObserver: SmsContentObserver? = null
+
+    private var telephonyCallback: Any? = null
+    @Suppress("DEPRECATION")
+    private var legacyPhoneListener: PhoneStateListener? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -76,6 +89,7 @@ class BridgeForegroundService : Service() {
 
         setAutoStartEnabled(this, true)
         acquireLocks()
+        registerLiveCallAndSmsMonitors()
 
         val ws = WifiWebSocketServer(
             context = applicationContext,
@@ -101,34 +115,108 @@ class BridgeForegroundService : Service() {
         ws.start()
         ble.start()
 
-        // Forward all telephony / SMS / call events to both Wi-Fi and BLE clients
+        // Forward all telephony / SMS / call events sequentially in order
         serviceScope.launch {
             BridgeEventBus.outboundEvents.collect { event ->
-                launch { ws.broadcast(event) }
+                ws.broadcast(event)
                 launch { ble.broadcast(event) }
             }
         }
 
-        // Send audio frames strictly sequentially in order over Wi-Fi WebSocket
+        // Send audio frames strictly sequentially over Wi-Fi WebSocket
         serviceScope.launch {
             BridgeEventBus.outboundAudioJson.collect { audioEvent ->
                 ws.broadcast(audioEvent)
             }
         }
 
-        // Periodic IP & device battery heartbeat every 30s
+        // Fast 5s call-state reconciliation + 15s device heartbeat
         serviceScope.launch {
+            var tick = 0
             while (isActive) {
-                delay(30_000L)
-                ws.refreshLocalIp()
-                val statusJson = CommandDispatcher.buildDeviceStatusJson(applicationContext, "status")
-                ws.broadcast(statusJson)
+                delay(5_000L)
+                tick++
+                CallController.syncActualTelephonyState(applicationContext)
+                if (tick % 3 == 0) {
+                    ws.refreshLocalIp()
+                    val statusJson = CommandDispatcher.buildDeviceStatusJson(applicationContext, "status")
+                    ws.broadcast(statusJson)
+                }
             }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun registerLiveCallAndSmsMonitors() {
+        if (smsObserver == null) {
+            smsObserver = SmsContentObserver(applicationContext).also { it.register() }
+        }
+
+        if (!ContactsAndHistoryHelper.hasPermission(applicationContext, Manifest.permission.READ_PHONE_STATE)) {
+            return
+        }
+
+        val tm = getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val cb = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
+                override fun onCallStateChanged(state: Int) {
+                    val stateStr = when (state) {
+                        TelephonyManager.CALL_STATE_RINGING -> TelephonyManager.EXTRA_STATE_RINGING
+                        TelephonyManager.CALL_STATE_OFFHOOK -> TelephonyManager.EXTRA_STATE_OFFHOOK
+                        else -> TelephonyManager.EXTRA_STATE_IDLE
+                    }
+                    CallController.onBroadcastCallStateChanged(applicationContext, stateStr, null)
+                }
+            }
+            try {
+                tm.registerTelephonyCallback(mainExecutor, cb)
+                telephonyCallback = cb
+            } catch (_: Exception) {
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val listener = object : PhoneStateListener() {
+                @Deprecated("Deprecated in Java")
+                override fun onCallStateChanged(state: Int, phoneNumber: String?) {
+                    val stateStr = when (state) {
+                        TelephonyManager.CALL_STATE_RINGING -> TelephonyManager.EXTRA_STATE_RINGING
+                        TelephonyManager.CALL_STATE_OFFHOOK -> TelephonyManager.EXTRA_STATE_OFFHOOK
+                        else -> TelephonyManager.EXTRA_STATE_IDLE
+                    }
+                    CallController.onBroadcastCallStateChanged(applicationContext, stateStr, phoneNumber)
+                }
+            }
+            try {
+                @Suppress("DEPRECATION")
+                tm.listen(listener, PhoneStateListener.LISTEN_CALL_STATE)
+                legacyPhoneListener = listener
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun unregisterLiveCallAndSmsMonitors() {
+        smsObserver?.unregister()
+        smsObserver = null
+
+        val tm = getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            (telephonyCallback as? TelephonyCallback)?.let {
+                try { tm.unregisterTelephonyCallback(it) } catch (_: Exception) {}
+            }
+            telephonyCallback = null
+        } else {
+            @Suppress("DEPRECATION")
+            legacyPhoneListener?.let {
+                try { tm.listen(it, PhoneStateListener.LISTEN_NONE) } catch (_: Exception) {}
+            }
+            legacyPhoneListener = null
         }
     }
 
     private fun stopBridge() {
         setAutoStartEnabled(this, false)
+        unregisterLiveCallAndSmsMonitors()
         wifiServer?.stop()
         bleServer?.stop()
         wifiServer = null
@@ -146,6 +234,7 @@ class BridgeForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        unregisterLiveCallAndSmsMonitors()
         wifiServer?.stop()
         bleServer?.stop()
         releaseLocks()

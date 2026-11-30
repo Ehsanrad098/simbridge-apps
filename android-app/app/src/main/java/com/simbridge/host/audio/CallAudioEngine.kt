@@ -33,7 +33,7 @@ import org.json.JSONObject
  */
 object CallAudioEngine {
     const val SAMPLE_RATE = 8000
-    const val FRAME_SAMPLES = 160 // 20ms at 8 kHz = 160 bytes μ-law
+    const val FRAME_SAMPLES = 320 // 40ms at 8 kHz = 320 bytes μ-law (25 fps -> low WebSocket overhead)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -187,6 +187,7 @@ object CallAudioEngine {
                     )
                     .setBufferSizeInBytes(bufferBytes)
                     .setTransferMode(AudioTrack.MODE_STREAM)
+                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
                     .build()
                 if (track.state == AudioTrack.STATE_INITIALIZED) {
                     return track

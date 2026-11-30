@@ -105,11 +105,12 @@ object CommandDispatcher {
             }
 
             "sync_request" -> {
-                val limit = if (isBleTransport) 12 else msg.optInt("limit", 60).coerceIn(5, 150)
+                val limit = if (isBleTransport) 8 else msg.optInt("limit", 50).coerceIn(5, 100)
+                val contactMap = ContactsAndHistoryHelper.buildContactNameMap(context)
                 val response = JSONObject()
                     .put("type", "sync_data")
-                    .put("threads", ContactsAndHistoryHelper.readSmsThreadsJson(context, limit))
-                    .put("callLogs", ContactsAndHistoryHelper.readCallLogsJson(context, if (isBleTransport) 10 else 50))
+                    .put("threads", ContactsAndHistoryHelper.readSmsThreadsJson(context, limit, contactMap))
+                    .put("callLogs", ContactsAndHistoryHelper.readCallLogsJson(context, if (isBleTransport) 8 else 40, contactMap))
                 if (!isBleTransport && msg.optBoolean("includeContacts", true)) {
                     response.put("contacts", ContactsAndHistoryHelper.readContactsJson(context, 250))
                 }

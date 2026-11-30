@@ -42,6 +42,7 @@ final class BridgeCoordinator: ObservableObject {
     private let voiceEngine = VoiceDuplexEngine()
     private var recentSmsKeys: Set<String> = []
     private var hasStarted: Bool = false
+    private var lastSyncRequestAt: Date = .distantPast
 
     var isAnyTransportConnected: Bool {
         wifiConnected || bleConnected
@@ -234,8 +235,13 @@ final class BridgeCoordinator: ObservableObject {
         }
     }
 
-    func requestFullSync() {
-        sendCommand(["type": "sync_request", "limit": 80, "includeContacts": true])
+    func requestFullSync(force: Bool = false) {
+        let now = Date()
+        if !force && now.timeIntervalSince(lastSyncRequestAt) < 2.0 {
+            return
+        }
+        lastSyncRequestAt = now
+        sendCommand(["type": "sync_request", "limit": 50, "includeContacts": true])
     }
 
     func loadThreadMessages(threadId: String, address: String) {
@@ -279,6 +285,20 @@ final class BridgeCoordinator: ObservableObject {
     func dial(number: String, simSlot: Int? = nil) {
         let clean = DigitNormalizer.normalize(number).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
+        // Optimistically present dialing overlay immediately for responsive UX
+        let callId = UUID().uuidString
+        activeCall = ActiveCallModel(
+            callId: callId,
+            state: "dialing",
+            number: clean,
+            contactName: nil,
+            simSlot: simSlot ?? selectedSimSlot,
+            speaker: false,
+            muted: false,
+            hold: false,
+            audioStream: false
+        )
+        showCallSheet = true
         sendCommand([
             "type": "dial",
             "number": clean,
@@ -293,6 +313,11 @@ final class BridgeCoordinator: ObservableObject {
 
     func hangupCall() {
         sendCommand(["type": "call_action", "action": "hangup"])
+        callKit.forceEndFromApp()
+        voiceEngine.stop()
+        activeCall = .idle
+        showCallSheet = false
+        iphoneSpeakerOn = false
     }
 
     func toggleSpeaker() {
@@ -384,6 +409,27 @@ final class BridgeCoordinator: ObservableObject {
 
         case "call_state":
             processCallState(dict)
+
+        case "dial_result":
+            let ok = (dict["ok"] as? Bool) ?? false
+            if !ok {
+                lastError = "خطا در شماره‌گیری روی گوشی اندروید (مجوز تماس یا باز کردن صفحه در پس‌زمینه را بررسی کنید)"
+                voiceEngine.stop()
+                callKit.forceEndFromApp()
+                activeCall = .idle
+                showCallSheet = false
+            }
+
+        case "sms_sent":
+            let ok = (dict["ok"] as? Bool) ?? false
+            if ok {
+                lastError = nil
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                    self?.requestFullSync(force: true)
+                }
+            } else {
+                lastError = (dict["error"] as? String) ?? "خطا در ارسال پیامک از سیم‌کارت اندروید"
+            }
 
         case "sms_incoming":
             let address = dict["address"] as? String ?? "Unknown"
@@ -512,8 +558,9 @@ final class BridgeCoordinator: ObservableObject {
             showCallSheet = false
             iphoneSpeakerOn = false
             if state == "ended" {
+                activeCall = .idle
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
-                    self?.requestFullSync()
+                    self?.requestFullSync(force: true)
                 }
             }
         }

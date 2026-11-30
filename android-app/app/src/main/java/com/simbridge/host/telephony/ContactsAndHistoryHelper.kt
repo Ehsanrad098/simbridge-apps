@@ -65,6 +65,44 @@ object ContactsAndHistoryHelper {
         return arr
     }
 
+    private fun normalizePhoneKey(number: String?): String {
+        if (number.isNullOrBlank()) return ""
+        val digits = OtpExtractor.normalizeDigits(number).filter { it.isDigit() }
+        return if (digits.length > 9) digits.takeLast(9) else digits
+    }
+
+    /**
+     * Loads contacts ONCE in a single fast SQLite scan (~15ms) instead of 100+ individual queries.
+     */
+    fun buildContactNameMap(context: Context): Map<String, String> {
+        val map = HashMap<String, String>()
+        if (!hasPermission(context, Manifest.permission.READ_CONTACTS)) return map
+        try {
+            context.contentResolver.query(
+                ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                arrayOf(
+                    ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+                    ContactsContract.CommonDataKinds.Phone.NUMBER
+                ),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    val name = cursor.getString(0)?.trim().orEmpty()
+                    val num = cursor.getString(1)?.trim().orEmpty()
+                    if (name.isEmpty() || num.isEmpty()) continue
+                    val key = normalizePhoneKey(num)
+                    if (key.isNotEmpty()) {
+                        map.putIfAbsent(key, name)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return map
+    }
+
     fun resolveContactName(context: Context, phoneNumber: String?): String? {
         if (phoneNumber.isNullOrBlank()) return null
         if (!hasPermission(context, Manifest.permission.READ_CONTACTS)) return null
@@ -87,7 +125,11 @@ object ContactsAndHistoryHelper {
         }
     }
 
-    fun readSmsThreadsJson(context: Context, limit: Int = 60): JSONArray {
+    fun readSmsThreadsJson(
+        context: Context,
+        limit: Int = 50,
+        contactMap: Map<String, String> = buildContactNameMap(context)
+    ): JSONArray {
         val result = JSONArray()
         if (!hasPermission(context, Manifest.permission.READ_SMS)) return result
 
@@ -109,7 +151,7 @@ object ContactsAndHistoryHelper {
                 "${Telephony.Sms.DATE} DESC"
             )?.use { cursor ->
                 while (cursor.moveToNext() && seenThreads.size < limit) {
-                    val threadId = cursor.getString(1) ?: continue
+                    val threadId = cursor.getString(1) ?: ""
                     val address = cursor.getString(2) ?: "Unknown"
                     val key = if (threadId.isNotBlank()) threadId else address
                     if (seenThreads.containsKey(key)) continue
@@ -118,7 +160,7 @@ object ContactsAndHistoryHelper {
                     val date = cursor.getLong(4)
                     val read = cursor.getInt(5) == 1
                     val type = cursor.getInt(6)
-                    val contactName = resolveContactName(context, address)
+                    val contactName = contactMap[normalizePhoneKey(address)]
 
                     val threadObj = JSONObject()
                         .put("threadId", threadId)
@@ -204,7 +246,11 @@ object ContactsAndHistoryHelper {
         return arr
     }
 
-    fun readCallLogsJson(context: Context, limit: Int = 50): JSONArray {
+    fun readCallLogsJson(
+        context: Context,
+        limit: Int = 50,
+        contactMap: Map<String, String> = buildContactNameMap(context)
+    ): JSONArray {
         val arr = JSONArray()
         if (!hasPermission(context, Manifest.permission.READ_CALL_LOG)) return arr
 
@@ -227,8 +273,8 @@ object ContactsAndHistoryHelper {
                 while (cursor.moveToNext() && count < limit) {
                     val id = cursor.getString(0) ?: ""
                     val number = cursor.getString(1) ?: "Unknown"
-                    val cachedName = cursor.getString(2)
-                        ?: resolveContactName(context, number)
+                    val cachedName = cursor.getString(2)?.takeIf { it.isNotBlank() }
+                        ?: contactMap[normalizePhoneKey(number)]
                     val rawType = cursor.getInt(3)
                     val date = cursor.getLong(4)
                     val duration = cursor.getLong(5)

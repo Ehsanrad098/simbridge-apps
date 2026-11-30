@@ -15,6 +15,8 @@ final class WifiSocketService: NSObject, NetServiceBrowserDelegate, NetServiceDe
     private var webSocketTask: URLSessionWebSocketTask?
     private var pingTimer: Timer?
     private let audioSendQueue = DispatchQueue(label: "com.simbridge.client.wsaudio", qos: .userInteractive)
+    private var pendingAudioFrames = 0
+    private let audioQueueLock = NSLock()
 
     private var currentHost: String = ""
     private var currentPort: Int = BridgeUUIDs.defaultPort
@@ -82,11 +84,23 @@ final class WifiSocketService: NSObject, NetServiceBrowserDelegate, NetServiceDe
     }
 
     func sendAudioMuLaw(_ mulaw: Data) {
+        audioQueueLock.lock()
+        if pendingAudioFrames >= 4 {
+            audioQueueLock.unlock()
+            return
+        }
+        pendingAudioFrames += 1
+        audioQueueLock.unlock()
+
         audioSendQueue.async { [weak self] in
-            self?.sendJson([
+            guard let self = self else { return }
+            self.sendJson([
                 "type": "audio_mulaw",
                 "b64": mulaw.base64EncodedString()
             ])
+            self.audioQueueLock.lock()
+            self.pendingAudioFrames = max(0, self.pendingAudioFrames - 1)
+            self.audioQueueLock.unlock()
         }
     }
 
@@ -102,6 +116,7 @@ final class WifiSocketService: NSObject, NetServiceBrowserDelegate, NetServiceDe
 
         onConnectionChanged?(false, "در حال اتصال به \(currentHost)...")
         let task = urlSession.webSocketTask(with: url)
+        task.maximumMessageSize = 4 * 1024 * 1024
         webSocketTask = task
         task.resume()
         listenNextMessage()

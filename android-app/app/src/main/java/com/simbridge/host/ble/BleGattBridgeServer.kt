@@ -25,11 +25,15 @@ import com.simbridge.host.protocol.CommandDispatcher
 import com.simbridge.host.protocol.ProtocolConstants
 import com.simbridge.host.service.BridgeEventBus
 import com.simbridge.host.telephony.ContactsAndHistoryHelper
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 
@@ -50,6 +54,8 @@ class BleGattBridgeServer(
     private val subscribedDevices = ConcurrentHashMap<String, BluetoothDevice>()
     private val authenticatedAddresses = ConcurrentHashMap.newKeySet<String>()
     private val deviceMtu = ConcurrentHashMap<String, Int>()
+    private val notifySendMutex = Mutex()
+    private val pendingNotifyAck = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
 
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
@@ -80,6 +86,12 @@ class BleGattBridgeServer(
         override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
             device.address?.let { addr ->
                 deviceMtu[addr] = mtu
+            }
+        }
+
+        override fun onNotificationSent(device: BluetoothDevice, status: Int) {
+            device.address?.let { addr ->
+                pendingNotifyAck.remove(addr)?.complete(status == BluetoothGatt.GATT_SUCCESS)
             }
         }
 
@@ -262,7 +274,8 @@ class BleGattBridgeServer(
     private suspend fun sendToDevice(device: BluetoothDevice, jsonText: String) {
         val server = gattServer ?: return
         val characteristic = eventCharacteristic ?: return
-        val mtu = deviceMtu[device.address] ?: 185
+        val addr = device.address ?: return
+        val mtu = deviceMtu[addr] ?: 185
         val maxSlice = (mtu - 7).coerceIn(16, 180)
         val packets = try {
             chunker.encode(jsonText, maxSlice)
@@ -270,23 +283,30 @@ class BleGattBridgeServer(
             return
         }
 
-        for (pkt in packets) {
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    val status = server.notifyCharacteristicChanged(device, characteristic, false, pkt)
-                    if (status != BluetoothStatusCodes.SUCCESS) {
-                        delay(18)
-                        server.notifyCharacteristicChanged(device, characteristic, false, pkt)
+        notifySendMutex.withLock {
+            for (pkt in packets) {
+                try {
+                    val ack = CompletableDeferred<Boolean>()
+                    pendingNotifyAck[addr] = ack
+                    val initiated = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        server.notifyCharacteristicChanged(device, characteristic, false, pkt) == BluetoothStatusCodes.SUCCESS
+                    } else {
+                        @Suppress("DEPRECATION")
+                        characteristic.value = pkt
+                        @Suppress("DEPRECATION")
+                        server.notifyCharacteristicChanged(device, characteristic, false)
                     }
-                } else {
-                    @Suppress("DEPRECATION")
-                    characteristic.value = pkt
-                    @Suppress("DEPRECATION")
-                    server.notifyCharacteristicChanged(device, characteristic, false)
+                    if (!initiated) {
+                        pendingNotifyAck.remove(addr)
+                        delay(20)
+                        continue
+                    }
+                    withTimeoutOrNull(180L) { ack.await() }
+                    pendingNotifyAck.remove(addr)
+                } catch (_: Exception) {
+                    pendingNotifyAck.remove(addr)
+                    break
                 }
-                if (packets.size > 1) delay(12)
-            } catch (_: Exception) {
-                break
             }
         }
     }

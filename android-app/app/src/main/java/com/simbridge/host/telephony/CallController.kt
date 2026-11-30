@@ -225,10 +225,32 @@ object CallController {
                 false
             }
             BridgeEventBus.addLog("درخواست قطع/رد تماس انجام شد ($ok)")
+            // Also verify actual telephony state 700ms later so iPhone never stays stuck if call already ended
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                syncActualTelephonyState(context)
+            }, 700L)
             ok
         } catch (e: Exception) {
             BridgeEventBus.addLog("خطا در قطع تماس: ${e.message}")
+            syncActualTelephonyState(context)
             false
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun syncActualTelephonyState(context: Context) {
+        try {
+            val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager ?: return
+            @Suppress("DEPRECATION")
+            val state = tm.callState
+            if (state == TelephonyManager.CALL_STATE_IDLE && currentState != "idle") {
+                applyStateTransition(context, "idle")
+            } else if (state == TelephonyManager.CALL_STATE_RINGING && currentState == "idle") {
+                applyStateTransition(context, "ringing")
+            } else if (state == TelephonyManager.CALL_STATE_OFFHOOK && currentState != "active") {
+                applyStateTransition(context, "active")
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -238,7 +260,7 @@ object CallController {
             BridgeEventBus.addLog("خطا: مجوز CALL_PHONE داده نشده است")
             return false
         }
-        val clean = number.trim()
+        val clean = number.filter { it.isDigit() || it in setOf('+', '*', '#') }.trim()
         if (clean.isEmpty()) return false
 
         return try {
@@ -254,25 +276,47 @@ object CallController {
 
             if (ContactsAndHistoryHelper.hasPermission(context, Manifest.permission.READ_PHONE_STATE)) {
                 val accounts = telecom.callCapablePhoneAccounts
-                if (simSlot in accounts.indices) {
+                if (accounts.size > 1 && simSlot in accounts.indices) {
                     extras.putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, accounts[simSlot])
+                } else if (accounts.size == 1) {
+                    extras.putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, accounts[0])
                 }
             }
 
+            var launched = false
             try {
                 telecom.placeCall(uri, extras)
-            } catch (_: Exception) {
+                launched = true
+            } catch (e: Exception) {
+                BridgeEventBus.addLog("placeCall ناموفق (${e.message}) — تلاش با ACTION_CALL")
+            }
+
+            if (!launched) {
                 val callIntent = Intent(Intent.ACTION_CALL, uri).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
                 context.startActivity(callIntent)
+                launched = true
             }
 
             BridgeEventBus.addLog("شماره‌گیری $clean با سیم‌کارت ${simSlot + 1}")
             BridgeEventBus.emitToClients(getCurrentStateJson())
-            true
+
+            // Safety check: if Android blocked background call launch, reset dialing state after 4s
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                if (currentState == "dialing") {
+                    syncActualTelephonyState(context)
+                    if (currentState == "dialing") {
+                        BridgeEventBus.addLog("شماره‌گیری در پس‌زمینه توسط سیستم‌عامل مسدود شد (پنجره بازشو در پس‌زمینه را فعال کنید)")
+                        applyStateTransition(context, "idle")
+                    }
+                }
+            }, 4000L)
+
+            launched
         } catch (e: Exception) {
             BridgeEventBus.addLog("خطا در شماره‌گیری: ${e.message}")
+            applyStateTransition(context, "idle")
             false
         }
     }

@@ -76,6 +76,8 @@ final class VoiceDuplexEngine {
 
     private var txCount: Int = 0
     private var rxCount: Int = 0
+    private var queuedPlaybackCount: Int = 0
+    private let bufferCounterLock = NSLock()
 
     func start(useIphoneSpeaker: Bool = false, forceRestart: Bool = false) {
         audioQueue.async { [weak self] in
@@ -169,9 +171,22 @@ final class VoiceDuplexEngine {
 
     func playInboundMuLaw(_ data: Data) {
         guard isRunning, !data.isEmpty, let fmt = playbackFormat, let player = playerNode else { return }
+
+        // Cap queued audio buffers to max 4 (~160ms) so latency never builds up
+        bufferCounterLock.lock()
+        if queuedPlaybackCount >= 4 {
+            bufferCounterLock.unlock()
+            return
+        }
+        queuedPlaybackCount += 1
+        bufferCounterLock.unlock()
+
         let floats = MuLawCodec.decodeToFloats(data)
         guard let pcmBuf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(floats.count)),
               let ch = pcmBuf.floatChannelData?[0] else {
+            bufferCounterLock.lock()
+            queuedPlaybackCount = max(0, queuedPlaybackCount - 1)
+            bufferCounterLock.unlock()
             return
         }
         pcmBuf.frameLength = AVAudioFrameCount(floats.count)
@@ -181,10 +196,15 @@ final class VoiceDuplexEngine {
         if !player.isPlaying {
             player.play()
         }
-        player.scheduleBuffer(pcmBuf, completionHandler: nil)
+        player.scheduleBuffer(pcmBuf) { [weak self] in
+            guard let self = self else { return }
+            self.bufferCounterLock.lock()
+            self.queuedPlaybackCount = max(0, self.queuedPlaybackCount - 1)
+            self.bufferCounterLock.unlock()
+        }
 
         rxCount += 1
-        if rxCount == 1 || rxCount % 25 == 0 {
+        if rxCount == 1 || rxCount % 20 == 0 {
             let rx = rxCount
             let tx = txCount
             DispatchQueue.main.async { [weak self] in
@@ -236,8 +256,8 @@ final class VoiceDuplexEngine {
         let count = Int(outBuffer.frameLength)
         guard convError == nil, count > 0, let int16Ptr = outBuffer.int16ChannelData?[0] else { return }
 
-        // Split into 160-byte (20ms) frames for low-latency delivery
-        let chunkSize = 160
+        // Split into 320-byte (40ms) frames matching Android CallAudioEngine
+        let chunkSize = 320
         var idx = 0
         while idx < count {
             let end = min(idx + chunkSize, count)
@@ -275,6 +295,9 @@ final class VoiceDuplexEngine {
         converter = nil
         txCount = 0
         rxCount = 0
+        bufferCounterLock.lock()
+        queuedPlaybackCount = 0
+        bufferCounterLock.unlock()
         DispatchQueue.main.async { [weak self] in
             self?.onStatsChanged?(0, 0)
         }
