@@ -88,8 +88,15 @@ jobs:
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/SimBridgeClient.app Payload/
 
-          # 1) Always apply clean Ad-Hoc Mach-O signature so ESign, Feather, GBox, Sideloadly, and AltStore re-sign cleanly
-          codesign --force --deep --sign - Payload/SimBridgeClient.app
+          # Verify Info.plist contains mandatory privacy keys (missing keys cause instant crash on launch)
+          plutil -p Payload/SimBridgeClient.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :NSBluetoothAlwaysUsageDescription" Payload/SimBridgeClient.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :NSLocalNetworkUsageDescription" Payload/SimBridgeClient.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" Payload/SimBridgeClient.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :UIBackgroundModes" Payload/SimBridgeClient.app/Info.plist
+
+          # 1) Always apply clean Ad-Hoc Mach-O signature (without --deep) so ESign, Feather, GBox, Sideloadly, and AltStore re-sign cleanly
+          codesign --force --sign - Payload/SimBridgeClient.app
           zip -r9 ../SimBridge-iOS-ReadyToSign.ipa Payload
 
           # 2) If user provided a .p12 certificate & .mobileprovision in GitHub Secrets, produce a fully Signed .ipa!

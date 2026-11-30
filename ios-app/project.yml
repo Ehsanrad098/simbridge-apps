@@ -17,8 +17,33 @@ targets:
     deploymentTarget: "16.0"
     sources:
       - path: SimBridgeClient
+        excludes:
+          - Info.plist
     info:
       path: SimBridgeClient/Info.plist
+      properties:
+        CFBundleDevelopmentRegion: fa
+        CFBundleDisplayName: سیم‌بریج
+        CFBundleShortVersionString: "2.0.0"
+        CFBundleVersion: "2"
+        LSRequiresIPhoneOS: true
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        NSBluetoothAlwaysUsageDescription: سیم‌بریج برای دریافت فوری زنگ تماس و پیامک از گوشی اندروید از بلوتوث کم‌مصرف استفاده می‌کند.
+        NSBluetoothPeripheralUsageDescription: سیم‌بریج برای اتصال به گوشی اندروید از بلوتوث استفاده می‌کند.
+        NSLocalNetworkUsageDescription: سیم‌بریج برای همگام‌سازی سریع پیامک‌ها، مخاطبین و تماس‌ها روی وای‌فای یا هات‌اسپات به شبکه محلی دسترسی دارد.
+        NSMicrophoneUsageDescription: برای انتقال صدای مکالمه از طریق میکروفون آیفون به گوشی اندروید.
+        NSBonjourServices:
+          - _simbridge._tcp
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+          NSAllowsArbitraryLoads: true
+        UIBackgroundModes:
+          - bluetooth-central
+          - audio
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.simbridge.client

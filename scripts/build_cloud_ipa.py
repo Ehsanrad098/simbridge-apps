@@ -144,11 +144,20 @@ def wait_and_download_artifacts(token: str, owner: str, repo: str):
         dl_url = art["archive_download_url"]
         zip_path = os.path.join(DIST_DIR, f"{name}.zip")
         print(f"[*] در حال دانلود {name}...")
+        # GitHub redirects artifact downloads to Azure Blob Storage; strip Authorization on cross-host redirect
+        class NoAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+                if new_req and "github.com" not in urllib.parse.urlparse(newurl).netloc:
+                    new_req.remove_header("Authorization")
+                return new_req
+
+        opener = urllib.request.build_opener(NoAuthRedirectHandler())
         req = urllib.request.Request(
             dl_url,
             headers={"Authorization": f"Bearer {token}", "User-Agent": "SimBridge-Builder"},
         )
-        with urllib.request.urlopen(req, timeout=120) as resp, open(zip_path, "wb") as out:
+        with opener.open(req, timeout=120) as resp, open(zip_path, "wb") as out:
             out.write(resp.read())
         with zipfile.ZipFile(zip_path, "r") as zf:
             zf.extractall(DIST_DIR)

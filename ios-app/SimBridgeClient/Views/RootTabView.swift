@@ -54,6 +54,9 @@ struct RootTabView: View {
                 .environmentObject(coordinator)
                 .environment(\.layoutDirection, .rightToLeft)
         }
+        .onAppear {
+            coordinator.startIfNeeded()
+        }
     }
 }
 

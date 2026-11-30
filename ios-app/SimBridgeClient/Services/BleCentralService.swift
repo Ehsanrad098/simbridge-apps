@@ -2,7 +2,7 @@ import Foundation
 import CoreBluetooth
 
 final class BleCentralService: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate, StreamDelegate {
-    private var centralManager: CBCentralManager!
+    private var centralManager: CBCentralManager?
     private var connectedPeripheral: CBPeripheral?
     private var eventChar: CBCharacteristic?
     private var commandChar: CBCharacteristic?
@@ -17,35 +17,33 @@ final class BleCentralService: NSObject, CBCentralManagerDelegate, CBPeripheralD
     var onJsonReceived: (([String: Any]) -> Void)?
     var onAudioMuLawReceived: ((Data) -> Void)?
 
-    override init() {
-        super.init()
-        centralManager = CBCentralManager(
-            delegate: self,
-            queue: .main,
-            options: [
-                CBCentralManagerOptionRestoreIdentifierKey: "com.simbridge.client.ble.central",
-                CBCentralManagerOptionShowPowerAlertKey: true
-            ]
-        )
-    }
-
     func startScanning(pin: String) {
         self.currentPin = DigitNormalizer.normalize(pin)
-        guard centralManager.state == .poweredOn else { return }
+        if centralManager == nil {
+            centralManager = CBCentralManager(
+                delegate: self,
+                queue: .main,
+                options: [
+                    CBCentralManagerOptionShowPowerAlertKey: true
+                ]
+            )
+            return
+        }
+        guard let central = centralManager, central.state == .poweredOn else { return }
 
         if let existing = connectedPeripheral, existing.state == .connected {
             authenticateOverBle()
             return
         }
 
-        let known = centralManager.retrieveConnectedPeripherals(withServices: [BridgeUUIDs.service])
+        let known = central.retrieveConnectedPeripherals(withServices: [BridgeUUIDs.service])
         if let first = known.first {
             connectToPeripheral(first)
             return
         }
 
         onStateChanged?(false, "در حال جستجوی بلوتوث اندروید...")
-        centralManager.scanForPeripherals(
+        central.scanForPeripherals(
             withServices: [BridgeUUIDs.service],
             options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
         )
@@ -53,9 +51,9 @@ final class BleCentralService: NSObject, CBCentralManagerDelegate, CBPeripheralD
 
     func stop() {
         closeL2capChannel()
-        centralManager.stopScan()
+        centralManager?.stopScan()
         if let p = connectedPeripheral {
-            centralManager.cancelPeripheralConnection(p)
+            centralManager?.cancelPeripheralConnection(p)
         }
         connectedPeripheral = nil
         eventChar = nil
@@ -116,11 +114,11 @@ final class BleCentralService: NSObject, CBCentralManagerDelegate, CBPeripheralD
     }
 
     private func connectToPeripheral(_ peripheral: CBPeripheral) {
-        centralManager.stopScan()
+        centralManager?.stopScan()
         connectedPeripheral = peripheral
         peripheral.delegate = self
         onStateChanged?(false, "در حال اتصال بلوتوث به \(peripheral.name ?? "اندروید")...")
-        centralManager.connect(peripheral, options: [
+        centralManager?.connect(peripheral, options: [
             CBConnectPeripheralOptionNotifyOnConnectionKey: true,
             CBConnectPeripheralOptionNotifyOnDisconnectionKey: true
         ])

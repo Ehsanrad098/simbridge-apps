@@ -39,14 +39,20 @@ final class BridgeCoordinator: ObservableObject {
     private let callKit = CallKitManager()
     private let voiceEngine = VoiceDuplexEngine()
     private var recentSmsKeys: Set<String> = []
+    private var hasStarted: Bool = false
 
     var isAnyTransportConnected: Bool {
         wifiConnected || bleConnected
     }
 
     init() {
-        NotificationHelper.shared.configure()
         wireCallbacks()
+    }
+
+    func startIfNeeded() {
+        guard !hasStarted else { return }
+        hasStarted = true
+        NotificationHelper.shared.configure()
         wifiService.startBonjourDiscovery()
         bleService.startScanning(pin: pin)
         if !hostIp.isEmpty {
