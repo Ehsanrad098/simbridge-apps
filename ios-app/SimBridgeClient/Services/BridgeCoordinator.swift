@@ -26,6 +26,8 @@ final class BridgeCoordinator: ObservableObject {
     @Published var activeCall: ActiveCallModel = .idle
     @Published var showCallSheet: Bool = false
     @Published var iphoneSpeakerOn: Bool = false
+    @Published var audioRxPackets: Int = 0
+    @Published var audioTxPackets: Int = 0
 
     // Synced data
     @Published var smsThreads: [SmsThreadModel] = []
@@ -136,6 +138,26 @@ final class BridgeCoordinator: ObservableObject {
                     self?.sendDtmf(String(ch))
                 }
             }
+        }
+
+        callKit.onAudioSessionActivated = { [weak self] in
+            Task { @MainActor in
+                guard let self = self else { return }
+                if self.activeCall.state == "active" || self.activeCall.audioStream {
+                    self.voiceEngine.start(useIphoneSpeaker: self.iphoneSpeakerOn, forceRestart: true)
+                }
+            }
+        }
+
+        callKit.onAudioSessionDeactivated = { [weak self] in
+            Task { @MainActor in
+                self?.voiceEngine.stop()
+            }
+        }
+
+        voiceEngine.onStatsChanged = { [weak self] rx, tx in
+            self?.audioRxPackets = rx
+            self?.audioTxPackets = tx
         }
 
         // Inbound μ-law audio from Wi-Fi WebSocket or BLE L2CAP
@@ -265,6 +287,7 @@ final class BridgeCoordinator: ObservableObject {
     }
 
     func answerCall() {
+        callKit.answerFromAppIfPending()
         sendCommand(["type": "call_action", "action": "answer"])
     }
 

@@ -135,9 +135,17 @@ object CallController {
         currentState = newState
 
         if (newState == "active" && previous != "active" && answeredRemotely) {
-            // Automatically start two-way audio bridge when call was answered or dialed from iPhone!
+            // Re-apply speakerphone after Telecom audio routing settles (0ms, 550ms, 1500ms)
+            // and start two-way μ-law audio bridge automatically
             setSpeakerphone(context, true)
             CallAudioEngine.start(context)
+            val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+            mainHandler.postDelayed({
+                if (currentState == "active") setSpeakerphone(context, true)
+            }, 550L)
+            mainHandler.postDelayed({
+                if (currentState == "active") setSpeakerphone(context, true)
+            }, 1500L)
         }
 
         if (newState == "idle") {

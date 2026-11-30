@@ -5,13 +5,13 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
-import android.os.Build
 import android.util.Base64
 import com.simbridge.host.service.BridgeEventBus
 import com.simbridge.host.telephony.ContactsAndHistoryHelper
@@ -24,11 +24,12 @@ import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 /**
- * Full-duplex 8000 Hz G.711 μ-law voice bridge using official Android 8+ SDK APIs:
- * - Tries VOICE_RECOGNITION / VOICE_COMMUNICATION AudioRecord sources
- * - Enables hardware DSP AcousticEchoCanceler, NoiseSuppressor, and AutomaticGainControl
- * - Plays incoming μ-law voice frames from iPhone via USAGE_VOICE_COMMUNICATION AudioTrack
- * - Emits outbound 20ms μ-law frames (160 bytes) to both BLE L2CAP and Wi-Fi WebSocket
+ * Full-duplex 8000 Hz G.711 μ-law voice bridge for unrooted Android 8+:
+ * - Uses VOICE_RECOGNITION / MIC AudioRecord (which captures loudspeaker cleanly even during MODE_IN_CALL)
+ *   with hardware AcousticEchoCanceler + NoiseSuppressor + AutomaticGainControl
+ * - Plays incoming iPhone voice via USAGE_MEDIA AudioTrack so Android's call HAL does not mute it
+ *   while cellular MODE_IN_CALL owns USAGE_VOICE_COMMUNICATION
+ * - Streams 20ms μ-law frames in strict order over both BLE L2CAP and Wi-Fi WebSocket
  */
 object CallAudioEngine {
     const val SAMPLE_RATE = 8000
@@ -45,14 +46,18 @@ object CallAudioEngine {
     private var echoCanceler: AcousticEchoCanceler? = null
     private var noiseSuppressor: NoiseSuppressor? = null
     private var gainControl: AutomaticGainControl? = null
+    private var savedMediaVolume: Int? = null
+    private var appContextRef: Context? = null
 
     var onOutboundMuLawFrame: ((ByteArray) -> Unit)? = null
 
     @SuppressLint("MissingPermission")
     fun start(context: Context): Boolean {
         if (isStreaming) return true
+        appContextRef = context.applicationContext
+
         if (!ContactsAndHistoryHelper.hasPermission(context, Manifest.permission.RECORD_AUDIO)) {
-            BridgeEventBus.addLog("مجوز میکروفون برای انتقال دوطرفه صدا لازم است")
+            BridgeEventBus.addLog("مجوز میکروفون (RECORD_AUDIO) داده نشده است")
             return false
         }
 
@@ -69,42 +74,24 @@ object CallAudioEngine {
         ).coerceAtLeast(FRAME_SAMPLES * 4)
 
         val recorder = openBestAudioRecord(minInBuf * 2) ?: run {
-            BridgeEventBus.addLog("خطا در راه‌اندازی ورودی صوتی تماس")
+            BridgeEventBus.addLog("خطا در باز کردن ورودی صدا برای مکالمه")
             return false
         }
 
         attachHardwareDsp(recorder.audioSessionId)
+        boostMediaVolumeForCall(context)
 
-        val track = try {
-            AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build()
-                )
-                .setAudioFormat(
-                    AudioFormat.Builder()
-                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                        .setSampleRate(SAMPLE_RATE)
-                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                        .build()
-                )
-                .setBufferSizeInBytes(minOutBuf * 2)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build()
-        } catch (_: Exception) {
-            null
-        }
-
+        val track = createPlaybackTrack(minOutBuf * 2)
         try {
             track?.play()
         } catch (_: Exception) {
         }
         playbackTrack = track
         isStreaming = true
+        BridgeEventBus.updateUi { it.copy(audioActive = true) }
 
         captureJob = scope.launch {
+            var sentFrames = 0L
             try {
                 recorder.startRecording()
                 val pcmBuf = ShortArray(FRAME_SAMPLES)
@@ -112,18 +99,22 @@ object CallAudioEngine {
                     val read = recorder.read(pcmBuf, 0, pcmBuf.size)
                     if (read > 0) {
                         val ulaw = MuLawCodec.encode(pcmBuf, read)
-                        // Send over BLE L2CAP if active, plus emit WebSocket event
                         onOutboundMuLawFrame?.invoke(ulaw)
                         val b64 = Base64.encodeToString(ulaw, Base64.NO_WRAP)
-                        BridgeEventBus.emitToClients(
+                        BridgeEventBus.emitAudioToClients(
                             JSONObject()
                                 .put("type", "audio_mulaw")
                                 .put("sampleRate", SAMPLE_RATE)
                                 .put("b64", b64)
                         )
+                        sentFrames++
+                        if (sentFrames == 1L) {
+                            BridgeEventBus.addLog("اولین بسته صدای مکالمه به آیفون ارسال شد")
+                        }
                     }
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                BridgeEventBus.addLog("خطا در استریم صدا: ${e.message}")
             } finally {
                 try {
                     recorder.stop()
@@ -133,7 +124,7 @@ object CallAudioEngine {
             }
         }
 
-        BridgeEventBus.addLog("پل صوتی دوطرفه (8kHz μ-law + حذف اکو سخت‌افزاری) فعال شد")
+        BridgeEventBus.addLog("انتقال صدای دوطرفه مکالمه فعال شد (8kHz μ-law)")
         return true
     }
 
@@ -161,30 +152,86 @@ object CallAudioEngine {
         captureJob?.cancel()
         captureJob = null
         releaseHardwareDsp()
+        restoreMediaVolume()
         try {
             playbackTrack?.stop()
             playbackTrack?.release()
         } catch (_: Exception) {
         }
         playbackTrack = null
+        BridgeEventBus.updateUi { it.copy(audioActive = false) }
+    }
+
+    private fun createPlaybackTrack(bufferBytes: Int): AudioTrack? {
+        // Try USAGE_MEDIA first so Android's GSM call HAL does not silence secondary voice tracks,
+        // falling back to USAGE_VOICE_COMMUNICATION if needed.
+        val usages = intArrayOf(
+            AudioAttributes.USAGE_MEDIA,
+            AudioAttributes.USAGE_VOICE_COMMUNICATION
+        )
+        for (usage in usages) {
+            try {
+                val track = AudioTrack.Builder()
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(usage)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                            .setSampleRate(SAMPLE_RATE)
+                            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                            .build()
+                    )
+                    .setBufferSizeInBytes(bufferBytes)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                    .build()
+                if (track.state == AudioTrack.STATE_INITIALIZED) {
+                    return track
+                }
+                track.release()
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
+    private fun boostMediaVolumeForCall(context: Context) {
+        try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
+            val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            if (savedMediaVolume == null) {
+                savedMediaVolume = cur
+            }
+            val target = (max * 0.85).toInt().coerceAtLeast(1)
+            if (cur < target) {
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun restoreMediaVolume() {
+        val prev = savedMediaVolume ?: return
+        savedMediaVolume = null
+        try {
+            val am = appContextRef?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            am.setStreamVolume(AudioManager.STREAM_MUSIC, prev, 0)
+        } catch (_: Exception) {
+        }
     }
 
     @SuppressLint("MissingPermission")
     private fun openBestAudioRecord(bufferBytes: Int): AudioRecord? {
-        // On Android 8-9 try VOICE_RECOGNITION first; on Android 10+ VOICE_COMMUNICATION activates hardware AEC
-        val sources = if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
-            intArrayOf(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                MediaRecorder.AudioSource.MIC
-            )
-        } else {
-            intArrayOf(
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                MediaRecorder.AudioSource.MIC
-            )
-        }
+        // VOICE_RECOGNITION & MIC avoid MODE_IN_CALL hardware mute on Samsung/Xiaomi Android 10-14
+        val sources = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION
+        )
 
         for (src in sources) {
             try {
@@ -196,6 +243,7 @@ object CallAudioEngine {
                     bufferBytes
                 )
                 if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                    BridgeEventBus.addLog("ساخت AudioRecord با منبع $src")
                     return rec
                 }
                 rec.release()

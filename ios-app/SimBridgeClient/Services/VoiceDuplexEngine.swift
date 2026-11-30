@@ -45,23 +45,26 @@ enum MuLawCodec {
 }
 
 /// Full-duplex voice engine on iPhone:
-/// - Captures iPhone / AirPods microphone with hardware Voice-Processing AEC -> 8 kHz μ-law -> Android
+/// - Keeps iOS hardware at native 48/44.1 kHz (never forcing 8 kHz on VoiceProcessingIO)
+/// - Captures iPhone / AirPods microphone -> resamples cleanly to 8 kHz μ-law -> Android
 /// - Plays incoming 8 kHz μ-law from Android -> iPhone earpiece / speaker / AirPods
 final class VoiceDuplexEngine {
-    static let sampleRate: Double = 8000.0
+    static let streamSampleRate: Double = 8000.0
 
     private var engine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
     private var converter: AVAudioConverter?
+    private let audioQueue = DispatchQueue(label: "com.simbridge.client.voice", qos: .userInteractive)
+
     private let playbackFormat = AVAudioFormat(
         commonFormat: .pcmFormatFloat32,
-        sampleRate: sampleRate,
+        sampleRate: streamSampleRate,
         channels: 1,
         interleaved: false
     )
     private let targetMicFormat = AVAudioFormat(
         commonFormat: .pcmFormatInt16,
-        sampleRate: sampleRate,
+        sampleRate: streamSampleRate,
         channels: 1,
         interleaved: true
     )
@@ -69,24 +72,48 @@ final class VoiceDuplexEngine {
     private(set) var isRunning: Bool = false
     var isMicMuted: Bool = false
     var onOutboundMuLawFrame: ((Data) -> Void)?
+    var onStatsChanged: ((Int, Int) -> Void)?
 
-    func start(useIphoneSpeaker: Bool = false) {
-        if isRunning { return }
+    private var txCount: Int = 0
+    private var rxCount: Int = 0
+
+    func start(useIphoneSpeaker: Bool = false, forceRestart: Bool = false) {
+        audioQueue.async { [weak self] in
+            self?.startInternal(useIphoneSpeaker: useIphoneSpeaker, forceRestart: forceRestart)
+        }
+    }
+
+    private func startInternal(useIphoneSpeaker: Bool, forceRestart: Bool) {
+        if isRunning {
+            if !forceRestart { return }
+            stopInternal()
+        }
 
         let session = AVAudioSession.sharedInstance()
-        var opts: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP]
+        var opts: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP, .mixWithOthers]
         if useIphoneSpeaker {
             opts.insert(.defaultToSpeaker)
         }
         try? session.setCategory(.playAndRecord, mode: .voiceChat, options: opts)
-        try? session.setPreferredSampleRate(Self.sampleRate)
         try? session.setPreferredIOBufferDuration(0.02)
         try? session.setActive(true)
+        if useIphoneSpeaker {
+            try? session.overrideOutputAudioPort(.speaker)
+        }
 
+        // First try with hardware VoiceProcessing AEC; if hardware/CallKit rejects it, retry without VP
+        if !tryBootAudioEngine(enableVoiceProcessing: true) {
+            _ = tryBootAudioEngine(enableVoiceProcessing: false)
+        }
+    }
+
+    private func tryBootAudioEngine(enableVoiceProcessing: Bool) -> Bool {
         let audioEngine = AVAudioEngine()
         let input = audioEngine.inputNode
-        // Enable iOS hardware Voice Processing Acoustic Echo Cancellation (AEC)
-        try? input.setVoiceProcessingEnabled(true)
+
+        if enableVoiceProcessing {
+            try? input.setVoiceProcessingEnabled(true)
+        }
 
         let player = AVAudioPlayerNode()
         audioEngine.attach(player)
@@ -94,25 +121,44 @@ final class VoiceDuplexEngine {
             audioEngine.connect(player, to: audioEngine.mainMixerNode, format: playFmt)
         }
 
-        let hwFormat = input.inputFormat(forBus: 0)
-        if hwFormat.sampleRate > 0, let outFmt = targetMicFormat {
-            let conv = AVAudioConverter(from: hwFormat, to: outFmt)
-            self.converter = conv
-
-            input.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
-                guard let self = self, self.isRunning, !self.isMicMuted, let conv = self.converter else { return }
-                self.convertAndSendMicBuffer(buffer, converter: conv, outFormat: outFmt)
-            }
+        let hwFormat = input.outputFormat(forBus: 0)
+        guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0, let outFmt = targetMicFormat else {
+            return false
         }
 
+        let monoHwFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: hwFormat.sampleRate,
+            channels: 1,
+            interleaved: false
+        )
+
+        let sourceFmt = (hwFormat.channelCount == 1) ? hwFormat : (monoHwFormat ?? hwFormat)
+        guard let conv = AVAudioConverter(from: sourceFmt, to: outFmt) else {
+            return false
+        }
+        self.converter = conv
+
+        input.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
+            guard let self = self, self.isRunning, !self.isMicMuted, let conv = self.converter else { return }
+            let monoBuffer = self.toMonoIfNeeded(buffer, monoFormat: monoHwFormat)
+            self.convertAndSendMicBuffer(monoBuffer, converter: conv, outFormat: outFmt)
+        }
+
+        audioEngine.prepare()
         do {
             try audioEngine.start()
             player.play()
             self.engine = audioEngine
             self.playerNode = player
+            self.txCount = 0
+            self.rxCount = 0
             self.isRunning = true
+            return true
         } catch {
-            stop()
+            input.removeTap(onBus: 0)
+            audioEngine.stop()
+            return false
         }
     }
 
@@ -132,7 +178,37 @@ final class VoiceDuplexEngine {
         for i in 0..<floats.count {
             ch[i] = floats[i]
         }
+        if !player.isPlaying {
+            player.play()
+        }
         player.scheduleBuffer(pcmBuf, completionHandler: nil)
+
+        rxCount += 1
+        if rxCount == 1 || rxCount % 25 == 0 {
+            let rx = rxCount
+            let tx = txCount
+            DispatchQueue.main.async { [weak self] in
+                self?.onStatsChanged?(rx, tx)
+            }
+        }
+    }
+
+    private func toMonoIfNeeded(_ buffer: AVAudioPCMBuffer, monoFormat: AVAudioFormat?) -> AVAudioPCMBuffer {
+        if buffer.format.channelCount <= 1 {
+            return buffer
+        }
+        guard let monoFmt = monoFormat,
+              let monoBuf = AVAudioPCMBuffer(pcmFormat: monoFmt, frameCapacity: buffer.frameLength),
+              let src0 = buffer.floatChannelData?[0],
+              let dst = monoBuf.floatChannelData?[0] else {
+            return buffer
+        }
+        let frames = Int(buffer.frameLength)
+        monoBuf.frameLength = buffer.frameLength
+        for i in 0..<frames {
+            dst[i] = src0[i]
+        }
+        return monoBuf
     }
 
     private func convertAndSendMicBuffer(
@@ -140,10 +216,11 @@ final class VoiceDuplexEngine {
         converter: AVAudioConverter,
         outFormat: AVAudioFormat
     ) {
-        let ratio = outFormat.sampleRate / inputBuffer.format.sampleRate
-        let outCapacity = AVAudioFrameCount(Double(inputBuffer.frameLength) * ratio) + 16
+        let ratio = outFormat.sampleRate / max(1.0, inputBuffer.format.sampleRate)
+        let outCapacity = AVAudioFrameCount(Double(inputBuffer.frameLength) * ratio) + 32
         guard let outBuffer = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: outCapacity) else { return }
 
+        converter.reset()
         var consumed = false
         var convError: NSError?
         converter.convert(to: outBuffer, error: &convError) { _, outStatus in
@@ -159,14 +236,36 @@ final class VoiceDuplexEngine {
         let count = Int(outBuffer.frameLength)
         guard convError == nil, count > 0, let int16Ptr = outBuffer.int16ChannelData?[0] else { return }
 
-        var ulaw = Data(capacity: count)
-        for i in 0..<count {
-            ulaw.append(MuLawCodec.encodeSample(int16Ptr[i]))
+        // Split into 160-byte (20ms) frames for low-latency delivery
+        let chunkSize = 160
+        var idx = 0
+        while idx < count {
+            let end = min(idx + chunkSize, count)
+            var ulaw = Data(capacity: end - idx)
+            for i in idx..<end {
+                ulaw.append(MuLawCodec.encodeSample(int16Ptr[i]))
+            }
+            onOutboundMuLawFrame?(ulaw)
+            txCount += 1
+            idx = end
         }
-        onOutboundMuLawFrame?(ulaw)
+
+        if txCount % 25 == 0 {
+            let rx = rxCount
+            let tx = txCount
+            DispatchQueue.main.async { [weak self] in
+                self?.onStatsChanged?(rx, tx)
+            }
+        }
     }
 
     func stop() {
+        audioQueue.async { [weak self] in
+            self?.stopInternal()
+        }
+    }
+
+    private func stopInternal() {
         isRunning = false
         engine?.inputNode.removeTap(onBus: 0)
         playerNode?.stop()
@@ -174,5 +273,10 @@ final class VoiceDuplexEngine {
         playerNode = nil
         engine = nil
         converter = nil
+        txCount = 0
+        rxCount = 0
+        DispatchQueue.main.async { [weak self] in
+            self?.onStatsChanged?(0, 0)
+        }
     }
 }

@@ -14,6 +14,7 @@ final class WifiSocketService: NSObject, NetServiceBrowserDelegate, NetServiceDe
     private var urlSession: URLSession!
     private var webSocketTask: URLSessionWebSocketTask?
     private var pingTimer: Timer?
+    private let audioSendQueue = DispatchQueue(label: "com.simbridge.client.wsaudio", qos: .userInteractive)
 
     private var currentHost: String = ""
     private var currentPort: Int = BridgeUUIDs.defaultPort
@@ -81,10 +82,12 @@ final class WifiSocketService: NSObject, NetServiceBrowserDelegate, NetServiceDe
     }
 
     func sendAudioMuLaw(_ mulaw: Data) {
-        sendJson([
-            "type": "audio_mulaw",
-            "b64": mulaw.base64EncodedString()
-        ])
+        audioSendQueue.async { [weak self] in
+            self?.sendJson([
+                "type": "audio_mulaw",
+                "b64": mulaw.base64EncodedString()
+            ])
+        }
     }
 
     private func openSocket() {

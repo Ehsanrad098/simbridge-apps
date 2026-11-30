@@ -13,6 +13,8 @@ final class CallKitManager: NSObject, CXProviderDelegate {
     var onMuteChanged: ((Bool) -> Void)?
     var onHoldChanged: ((Bool) -> Void)?
     var onPlayDtmf: ((String) -> Void)?
+    var onAudioSessionActivated: (() -> Void)?
+    var onAudioSessionDeactivated: (() -> Void)?
 
     override init() {
         let config = CXProviderConfiguration()
@@ -79,6 +81,13 @@ final class CallKitManager: NSObject, CXProviderDelegate {
         }
     }
 
+    func answerFromAppIfPending() {
+        guard let uuid = activeUUID else { return }
+        let ans = CXAnswerCallAction(call: uuid)
+        let tx = CXTransaction(action: ans)
+        callController.request(tx) { _ in }
+    }
+
     // MARK: - CXProviderDelegate
 
     func providerDidReset(_ provider: CXProvider) {
@@ -121,9 +130,17 @@ final class CallKitManager: NSObject, CXProviderDelegate {
         action.fulfill()
     }
 
+    func provider(_ provider: CXProvider, didActivate audioSession: AVAudioSession) {
+        onAudioSessionActivated?()
+    }
+
+    func provider(_ provider: CXProvider, didDeactivate audioSession: AVAudioSession) {
+        onAudioSessionDeactivated?()
+    }
+
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker])
+        try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP, .mixWithOthers])
         try? session.setActive(true)
     }
 }

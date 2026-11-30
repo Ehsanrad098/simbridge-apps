@@ -108,6 +108,16 @@ struct ActiveCallOverlayView: View {
                             .foregroundColor(.gray)
                             .environment(\.layoutDirection, .leftToRight)
                     }
+
+                    if call.audioStream {
+                        Text("صدا: دریافت \(coordinator.audioRxPackets) • ارسال \(coordinator.audioTxPackets)")
+                            .font(.caption.monospacedDigit())
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Color.green.opacity(0.22))
+                            .foregroundColor(.green)
+                            .clipShape(Capsule())
+                    }
                 }
 
                 Spacer()

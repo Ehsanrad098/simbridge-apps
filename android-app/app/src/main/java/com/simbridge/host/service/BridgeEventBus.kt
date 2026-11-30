@@ -1,5 +1,6 @@
 package com.simbridge.host.service
 
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -19,18 +20,32 @@ data class BridgeUiState(
     val bleAdvertising: Boolean = false,
     val callState: String = "idle",
     val activeNumber: String? = null,
+    val audioActive: Boolean = false,
     val logs: List<String> = emptyList()
 )
 
 object BridgeEventBus {
-    private val _outboundEvents = MutableSharedFlow<JSONObject>(extraBufferCapacity = 64)
+    private val _outboundEvents = MutableSharedFlow<JSONObject>(
+        extraBufferCapacity = 64,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
     val outboundEvents: SharedFlow<JSONObject> = _outboundEvents
+
+    private val _outboundAudioJson = MutableSharedFlow<JSONObject>(
+        extraBufferCapacity = 32,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+    val outboundAudioJson: SharedFlow<JSONObject> = _outboundAudioJson
 
     private val _uiState = MutableStateFlow(BridgeUiState())
     val uiState: StateFlow<BridgeUiState> = _uiState
 
     fun emitToClients(payload: JSONObject) {
         _outboundEvents.tryEmit(payload)
+    }
+
+    fun emitAudioToClients(payload: JSONObject) {
+        _outboundAudioJson.tryEmit(payload)
     }
 
     fun updateUi(transform: (BridgeUiState) -> BridgeUiState) {

@@ -109,6 +109,13 @@ class BridgeForegroundService : Service() {
             }
         }
 
+        // Send audio frames strictly sequentially in order over Wi-Fi WebSocket
+        serviceScope.launch {
+            BridgeEventBus.outboundAudioJson.collect { audioEvent ->
+                ws.broadcast(audioEvent)
+            }
+        }
+
         // Periodic IP & device battery heartbeat every 30s
         serviceScope.launch {
             while (isActive) {
