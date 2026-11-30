@@ -62,13 +62,22 @@ class BridgeForegroundService : Service() {
                 stopSelf()
                 return START_NOT_STICKY
             }
-            ACTION_RESTART_BLE -> {
+            ACTION_RESTART_BLE, ACTION_REFRESH_PERMISSIONS -> {
+                promoteForegroundService()
+                registerLiveCallAndSmsMonitors()
+                wifiServer?.refreshLocalIp()
                 bleServer?.stop()
                 bleServer?.start()
                 return START_STICKY
             }
         }
 
+        promoteForegroundService()
+        startBridgeIfNeeded()
+        return START_STICKY
+    }
+
+    private fun promoteForegroundService() {
         val notification = buildNotification("سرویس انتقال تماس و پیامک فعال است")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             var fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
@@ -93,9 +102,6 @@ class BridgeForegroundService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
-
-        startBridgeIfNeeded()
-        return START_STICKY
     }
 
     private fun startBridgeIfNeeded() {
@@ -162,8 +168,14 @@ class BridgeForegroundService : Service() {
 
     @SuppressLint("MissingPermission")
     private fun registerLiveCallAndSmsMonitors() {
-        if (smsObserver == null) {
+        if (smsObserver == null &&
+            ContactsAndHistoryHelper.hasPermission(applicationContext, Manifest.permission.READ_SMS)
+        ) {
             smsObserver = SmsContentObserver(applicationContext).also { it.register() }
+        }
+
+        if (telephonyCallback != null || legacyPhoneListener != null) {
+            return
         }
 
         if (!ContactsAndHistoryHelper.hasPermission(applicationContext, Manifest.permission.READ_PHONE_STATE)) {
@@ -329,6 +341,7 @@ class BridgeForegroundService : Service() {
         const val ACTION_START = "com.simbridge.host.START"
         const val ACTION_STOP = "com.simbridge.host.STOP"
         const val ACTION_RESTART_BLE = "com.simbridge.host.RESTART_BLE"
+        const val ACTION_REFRESH_PERMISSIONS = "com.simbridge.host.REFRESH_PERMISSIONS"
 
         fun getSavedPin(context: Context): String {
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

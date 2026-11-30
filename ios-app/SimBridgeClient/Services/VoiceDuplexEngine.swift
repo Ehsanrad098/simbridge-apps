@@ -254,7 +254,6 @@ final class VoiceDuplexEngine {
         let outCapacity = AVAudioFrameCount(Double(inputBuffer.frameLength) * ratio) + 32
         guard let outBuffer = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: outCapacity) else { return }
 
-        converter.reset()
         var consumed = false
         var convError: NSError?
         converter.convert(to: outBuffer, error: &convError) { _, outStatus in

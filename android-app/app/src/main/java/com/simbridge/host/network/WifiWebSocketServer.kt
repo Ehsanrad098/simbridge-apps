@@ -240,7 +240,7 @@ class WifiWebSocketServer(
     }
 
     companion object {
-        fun detectBestLocalIpv4(): String {
+        fun detectAllLocalIpv4s(): List<String> {
             return try {
                 val candidates = ArrayList<Pair<Int, String>>()
                 val interfaces = Collections.list(NetworkInterface.getNetworkInterfaces())
@@ -261,10 +261,14 @@ class WifiWebSocketServer(
                         candidates.add(priority to ip)
                     }
                 }
-                candidates.maxByOrNull { it.first }?.second ?: "0.0.0.0"
+                candidates.sortedByDescending { it.first }.map { it.second }.distinct()
             } catch (_: Exception) {
-                "0.0.0.0"
+                emptyList()
             }
+        }
+
+        fun detectBestLocalIpv4(): String {
+            return detectAllLocalIpv4s().firstOrNull() ?: "0.0.0.0"
         }
     }
 }

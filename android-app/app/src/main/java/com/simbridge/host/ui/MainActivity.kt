@@ -154,7 +154,7 @@ fun SimBridgeHostScreen() {
         if (uiState.running) {
             context.startService(
                 Intent(context, BridgeForegroundService::class.java).apply {
-                    action = BridgeForegroundService.ACTION_RESTART_BLE
+                    action = BridgeForegroundService.ACTION_REFRESH_PERMISSIONS
                 }
             )
         }

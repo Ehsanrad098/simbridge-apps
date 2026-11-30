@@ -43,6 +43,9 @@ final class BridgeCoordinator: ObservableObject {
     private var recentSmsKeys: Set<String> = []
     private var hasStarted: Bool = false
     private var lastSyncRequestAt: Date = .distantPast
+    private var lastShownCallId: String = ""
+    private var recentlyEndedCallId: String = ""
+    private var recentlyEndedAt: Date = .distantPast
 
     var isAnyTransportConnected: Bool {
         wifiConnected || bleConnected
@@ -58,6 +61,15 @@ final class BridgeCoordinator: ObservableObject {
         NotificationHelper.shared.configure()
         wifiService.startBonjourDiscovery()
         bleService.startScanning(pin: pin)
+        if let gw = WifiSocketService.detectWifiGatewayCandidate() {
+            wifiService.probeCandidateHost(gw, port: hostPort) { [weak self] reachableIp, reachablePort in
+                guard let self = self, !self.wifiConnected else { return }
+                self.hostIp = reachableIp
+                self.hostPort = reachablePort
+                self.saveSettings()
+                self.wifiService.connect(host: reachableIp, port: reachablePort, pin: self.pin)
+            }
+        }
         if !hostIp.isEmpty {
             wifiService.connect(host: hostIp, port: hostPort, pin: pin)
         }
@@ -101,12 +113,14 @@ final class BridgeCoordinator: ObservableObject {
         bleService.onHostInfoDiscovered = { [weak self] ip, port in
             Task { @MainActor in
                 guard let self = self else { return }
-                let changed = (self.hostIp != ip || self.hostPort != port)
-                if changed || !self.wifiConnected {
-                    self.hostIp = ip
-                    self.hostPort = port
-                    self.saveSettings()
-                    self.wifiService.connect(host: ip, port: port, pin: self.pin)
+                if !self.wifiConnected {
+                    self.wifiService.probeCandidateHost(ip, port: port) { [weak self] reachableIp, reachablePort in
+                        guard let self = self, !self.wifiConnected else { return }
+                        self.hostIp = reachableIp
+                        self.hostPort = reachablePort
+                        self.saveSettings()
+                        self.wifiService.connect(host: reachableIp, port: reachablePort, pin: self.pin)
+                    }
                 }
             }
         }
@@ -240,7 +254,11 @@ final class BridgeCoordinator: ObservableObject {
 
     private func sendCommand(_ payload: [String: Any], preferWifi: Bool = true) {
         if preferWifi && wifiService.isConnected {
-            wifiService.sendJson(payload)
+            wifiService.sendJson(payload) { [weak self] in
+                if self?.bleService.isReady == true {
+                    self?.bleService.sendJson(payload)
+                }
+            }
         } else if bleService.isReady {
             bleService.sendJson(payload)
         } else {
@@ -327,6 +345,8 @@ final class BridgeCoordinator: ObservableObject {
 
     func hangupCall() {
         RingtonePlayer.shared.stopRinging()
+        recentlyEndedCallId = activeCall.callId
+        recentlyEndedAt = Date()
         sendCommand(["type": "call_action", "action": "hangup"])
         callKit.forceEndFromApp()
         voiceEngine.stop()
@@ -547,9 +567,15 @@ final class BridgeCoordinator: ObservableObject {
 
     private func processCallState(_ dict: [String: Any]) {
         let state = dict["state"] as? String ?? "idle"
+        let callId = dict["callId"] as? String ?? UUID().uuidString
+        // Ignore stale in-flight packets for a call the user just hung up locally
+        if !callId.isEmpty && callId == recentlyEndedCallId && Date().timeIntervalSince(recentlyEndedAt) < 3.5 && state != "idle" && state != "ended" {
+            return
+        }
+
         let audioOn = dict["audioStream"] as? Bool ?? false
         let model = ActiveCallModel(
-            callId: dict["callId"] as? String ?? UUID().uuidString,
+            callId: callId,
             state: state,
             number: dict["number"] as? String ?? "",
             contactName: dict["contactName"] as? String,
@@ -560,6 +586,7 @@ final class BridgeCoordinator: ObservableObject {
             audioStream: audioOn
         )
 
+        let prevState = activeCall.state
         activeCall = model
         callKit.handleRemoteCallState(model)
 
@@ -576,8 +603,12 @@ final class BridgeCoordinator: ObservableObject {
         }
 
         if state == "ringing" || state == "dialing" || state == "active" {
-            showCallSheet = true
+            if lastShownCallId != callId || prevState != state {
+                lastShownCallId = callId
+                showCallSheet = true
+            }
         } else {
+            lastShownCallId = ""
             showCallSheet = false
             iphoneSpeakerOn = false
             if state == "ended" {

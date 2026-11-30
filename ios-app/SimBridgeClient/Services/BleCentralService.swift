@@ -230,7 +230,11 @@ final class BleCentralService: NSObject, CBCentralManagerDelegate, CBPeripheralD
                 peripheral.readValue(for: ch)
             }
         }
-        if eventChar != nil && commandChar != nil {
+    }
+
+    func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        guard characteristic.uuid == BridgeUUIDs.eventNotify else { return }
+        if error == nil && characteristic.isNotifying && commandChar != nil {
             onStateChanged?(true, "متصل (BLE)")
             authenticateOverBle()
         }
@@ -255,11 +259,14 @@ final class BleCentralService: NSObject, CBCentralManagerDelegate, CBPeripheralD
         if characteristic.uuid == BridgeUUIDs.hostInfo {
             if let data = characteristic.value,
                let text = String(data: data, encoding: .utf8) {
-                let parts = text.split(separator: ":")
-                if parts.count == 2,
-                   let port = Int(parts[1]),
-                   parts[0] != "0.0.0.0" {
-                    onHostInfoDiscovered?(String(parts[0]), port)
+                let entries = text.split(separator: ",")
+                for entry in entries {
+                    let parts = entry.split(separator: ":")
+                    if parts.count == 2,
+                       let port = Int(parts[1]),
+                       parts[0] != "0.0.0.0" {
+                        onHostInfoDiscovered?(String(parts[0]), port)
+                    }
                 }
             }
             return

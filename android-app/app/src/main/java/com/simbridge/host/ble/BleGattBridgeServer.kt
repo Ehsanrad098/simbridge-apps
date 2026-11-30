@@ -129,8 +129,10 @@ class BleGattBridgeServer(
             val payload = when (characteristic.uuid) {
                 ProtocolConstants.BLE_L2CAP_PSM_CHAR_UUID -> l2capAudioServer.getPsmLittleEndianBytes()
                 ProtocolConstants.BLE_HOST_INFO_CHAR_UUID -> {
-                    val ip = WifiWebSocketServer.detectBestLocalIpv4()
-                    "$ip:${ProtocolConstants.DEFAULT_PORT}".toByteArray(Charsets.UTF_8)
+                    val ips = WifiWebSocketServer.detectAllLocalIpv4s()
+                    val text = if (ips.isEmpty()) "0.0.0.0:${ProtocolConstants.DEFAULT_PORT}"
+                    else ips.joinToString(",") { "$it:${ProtocolConstants.DEFAULT_PORT}" }
+                    text.toByteArray(Charsets.UTF_8)
                 }
                 else -> ByteArray(0)
             }
