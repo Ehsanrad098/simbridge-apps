@@ -1,0 +1,492 @@
+import Foundation
+import SwiftUI
+
+@MainActor
+final class BridgeCoordinator: ObservableObject {
+    // Connection state
+    @Published var wifiConnected: Bool = false
+    @Published var wifiStatusText: String = "قطع"
+    @Published var bleConnected: Bool = false
+    @Published var bleStatusText: String = "در انتظار اسکن"
+    @Published var discoveredHosts: [DiscoveredHost] = []
+
+    // Saved settings
+    @Published var hostIp: String = UserDefaults.standard.string(forKey: "sb_host_ip") ?? "192.168.43.1"
+    @Published var hostPort: Int = {
+        let p = UserDefaults.standard.integer(forKey: "sb_host_port")
+        return p > 0 ? p : BridgeUUIDs.defaultPort
+    }()
+    @Published var pin: String = UserDefaults.standard.string(forKey: "sb_pin") ?? "1234"
+    @Published var selectedSimSlot: Int = 0
+
+    // Remote Android device state
+    @Published var androidDeviceName: String = "گوشی اندروید"
+    @Published var androidBattery: Int = 100
+    @Published var sims: [SimCardModel] = [SimCardModel(slot: 0, subId: -1, carrier: "سیم‌کارت ۱")]
+    @Published var activeCall: ActiveCallModel = .idle
+    @Published var showCallSheet: Bool = false
+    @Published var iphoneSpeakerOn: Bool = false
+
+    // Synced data
+    @Published var smsThreads: [SmsThreadModel] = []
+    @Published var currentThreadMessages: [SmsMessageModel] = []
+    @Published var callLogs: [CallLogModel] = []
+    @Published var contacts: [ContactModel] = []
+    @Published var lastError: String?
+
+    private let wifiService = WifiSocketService()
+    private let bleService = BleCentralService()
+    private let callKit = CallKitManager()
+    private let voiceEngine = VoiceDuplexEngine()
+    private var recentSmsKeys: Set<String> = []
+
+    var isAnyTransportConnected: Bool {
+        wifiConnected || bleConnected
+    }
+
+    init() {
+        NotificationHelper.shared.configure()
+        wireCallbacks()
+        wifiService.startBonjourDiscovery()
+        bleService.startScanning(pin: pin)
+        if !hostIp.isEmpty {
+            wifiService.connect(host: hostIp, port: hostPort, pin: pin)
+        }
+    }
+
+    private func wireCallbacks() {
+        wifiService.onConnectionChanged = { [weak self] connected, status in
+            Task { @MainActor in
+                self?.wifiConnected = connected
+                self?.wifiStatusText = status
+            }
+        }
+
+        wifiService.onHostsDiscovered = { [weak self] hosts in
+            Task { @MainActor in
+                guard let self = self else { return }
+                self.discoveredHosts = hosts
+                // Auto-connect if not yet connected on Wi-Fi
+                if !self.wifiConnected, let first = hosts.first {
+                    self.hostIp = first.host
+                    self.hostPort = first.port
+                    self.saveSettings()
+                    self.wifiService.connect(host: first.host, port: first.port, pin: self.pin)
+                }
+            }
+        }
+
+        wifiService.onJsonReceived = { [weak self] dict in
+            Task { @MainActor in
+                self?.handleIncomingJson(dict, fromBle: false)
+            }
+        }
+
+        bleService.onStateChanged = { [weak self] connected, status in
+            Task { @MainActor in
+                self?.bleConnected = connected
+                self?.bleStatusText = status
+            }
+        }
+
+        bleService.onJsonReceived = { [weak self] dict in
+            Task { @MainActor in
+                guard let self = self else { return }
+                self.handleIncomingJson(dict, fromBle: true)
+                // If BLE woke us up in background while Wi-Fi socket dropped, opportunistically reconnect Wi-Fi
+                if !self.wifiConnected, !self.hostIp.isEmpty {
+                    self.wifiService.connect(host: self.hostIp, port: self.hostPort, pin: self.pin)
+                }
+            }
+        }
+
+        callKit.onAnswerCall = { [weak self] in
+            Task { @MainActor in
+                self?.answerCall()
+            }
+        }
+
+        callKit.onEndCall = { [weak self] in
+            Task { @MainActor in
+                self?.hangupCall()
+            }
+        }
+
+        callKit.onMuteChanged = { [weak self] muted in
+            Task { @MainActor in
+                self?.setCallMute(muted)
+            }
+        }
+
+        callKit.onHoldChanged = { [weak self] held in
+            Task { @MainActor in
+                self?.setCallHold(held)
+            }
+        }
+
+        callKit.onPlayDtmf = { [weak self] digits in
+            Task { @MainActor in
+                for ch in digits {
+                    self?.sendDtmf(String(ch))
+                }
+            }
+        }
+
+        // Inbound μ-law audio from Wi-Fi WebSocket or BLE L2CAP
+        wifiService.onAudioMuLawReceived = { [weak self] data in
+            self?.voiceEngine.playInboundMuLaw(data)
+        }
+
+        bleService.onAudioMuLawReceived = { [weak self] data in
+            guard let self = self else { return }
+            // Avoid double playback if Wi-Fi WebSocket is also delivering frames
+            if !self.wifiService.isConnected {
+                self.voiceEngine.playInboundMuLaw(data)
+            }
+        }
+
+        // Outbound μ-law microphone audio from iPhone / AirPods -> Android
+        voiceEngine.onOutboundMuLawFrame = { [weak self] frame in
+            guard let self = self else { return }
+            if self.bleService.isL2capAudioReady && !self.wifiService.isConnected {
+                self.bleService.sendAudioMuLaw(frame)
+            } else if self.wifiService.isConnected {
+                self.wifiService.sendAudioMuLaw(frame)
+            } else if self.bleService.isL2capAudioReady {
+                self.bleService.sendAudioMuLaw(frame)
+            }
+        }
+
+        NotificationHelper.shared.onQuickReplySms = { [weak self] address, body, simSlot in
+            Task { @MainActor in
+                self?.sendSms(to: address, body: body, simSlot: simSlot)
+            }
+        }
+    }
+
+    func saveSettings() {
+        let cleanPin = DigitNormalizer.normalize(pin).filter(\.isNumber)
+        if !cleanPin.isEmpty { pin = cleanPin }
+        UserDefaults.standard.set(hostIp, forKey: "sb_host_ip")
+        UserDefaults.standard.set(hostPort, forKey: "sb_host_port")
+        UserDefaults.standard.set(pin, forKey: "sb_pin")
+    }
+
+    func connectAll() {
+        saveSettings()
+        wifiService.startBonjourDiscovery()
+        wifiService.connect(host: hostIp, port: hostPort, pin: pin)
+        bleService.startScanning(pin: pin)
+    }
+
+    func applyPairingUri(_ uriString: String) -> Bool {
+        // Format: simbridge://192.168.43.1:8765?pin=1234
+        guard let comps = URLComponents(string: uriString.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let host = comps.host, !host.isEmpty else {
+            return false
+        }
+        hostIp = host
+        if let p = comps.port, p > 0 { hostPort = p }
+        if let qPin = comps.queryItems?.first(where: { $0.name == "pin" })?.value, !qPin.isEmpty {
+            pin = qPin
+        }
+        connectAll()
+        return true
+    }
+
+    // MARK: - Outbound Actions (Prefer Wi-Fi, Seamless Fallback to BLE)
+
+    private func sendCommand(_ payload: [String: Any], preferWifi: Bool = true) {
+        if preferWifi && wifiService.isConnected {
+            wifiService.sendJson(payload)
+        } else if bleService.isReady {
+            bleService.sendJson(payload)
+        } else {
+            wifiService.sendJson(payload)
+        }
+    }
+
+    func requestFullSync() {
+        sendCommand(["type": "sync_request", "limit": 80, "includeContacts": true])
+    }
+
+    func loadThreadMessages(threadId: String, address: String) {
+        currentThreadMessages = []
+        sendCommand([
+            "type": "thread_request",
+            "threadId": threadId,
+            "address": address
+        ])
+    }
+
+    func sendSms(to address: String, body: String, simSlot: Int? = nil) {
+        let cleanAddr = DigitNormalizer.normalize(address).trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanBody = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanAddr.isEmpty, !cleanBody.isEmpty else { return }
+
+        let chosenSim = simSlot ?? selectedSimSlot
+        let tempId = UUID().uuidString
+
+        // Optimistic UI append
+        currentThreadMessages.append(
+            SmsMessageModel(
+                id: tempId,
+                address: cleanAddr,
+                body: cleanBody,
+                timestamp: Date().timeIntervalSince1970 * 1000,
+                outgoing: true,
+                otp: nil
+            )
+        )
+
+        sendCommand([
+            "type": "sms_send",
+            "tempId": tempId,
+            "address": cleanAddr,
+            "body": cleanBody,
+            "simSlot": chosenSim
+        ])
+    }
+
+    func dial(number: String, simSlot: Int? = nil) {
+        let clean = DigitNormalizer.normalize(number).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        sendCommand([
+            "type": "dial",
+            "number": clean,
+            "simSlot": simSlot ?? selectedSimSlot
+        ])
+    }
+
+    func answerCall() {
+        sendCommand(["type": "call_action", "action": "answer"])
+    }
+
+    func hangupCall() {
+        sendCommand(["type": "call_action", "action": "hangup"])
+    }
+
+    func toggleSpeaker() {
+        sendCommand([
+            "type": "call_action",
+            "action": "speaker",
+            "enabled": !activeCall.speaker
+        ])
+    }
+
+    func setCallMute(_ muted: Bool) {
+        voiceEngine.isMicMuted = muted
+        sendCommand([
+            "type": "call_action",
+            "action": "mute",
+            "enabled": muted
+        ])
+    }
+
+    func setCallHold(_ held: Bool) {
+        sendCommand([
+            "type": "call_action",
+            "action": "hold",
+            "enabled": held
+        ])
+    }
+
+    func sendDtmf(_ digit: String) {
+        sendCommand([
+            "type": "call_action",
+            "action": "dtmf",
+            "digit": digit
+        ])
+    }
+
+    func toggleIphoneSpeaker() {
+        iphoneSpeakerOn.toggle()
+        voiceEngine.setIphoneSpeaker(iphoneSpeakerOn)
+    }
+
+    func toggleAmbientAudioStream() {
+        let next = !activeCall.audioStream
+        if next {
+            voiceEngine.start(useIphoneSpeaker: iphoneSpeakerOn)
+        } else {
+            voiceEngine.stop()
+        }
+        sendCommand([
+            "type": "call_action",
+            "action": "audio_stream",
+            "enabled": next
+        ])
+    }
+
+    // MARK: - Inbound Protocol Handler
+
+    private func handleIncomingJson(_ dict: [String: Any], fromBle: Bool) {
+        guard let type = dict["type"] as? String else { return }
+
+        switch type {
+        case "auth_result", "status":
+            let ok = (dict["ok"] as? Bool) ?? true
+            if !ok {
+                lastError = (dict["error"] as? String) ?? "خطای احراز هویت رمز پین"
+                return
+            }
+            lastError = nil
+            if let dev = dict["deviceName"] as? String, !dev.isEmpty {
+                androidDeviceName = dev
+            }
+            if let bat = dict["battery"] as? Int {
+                androidBattery = bat
+            }
+            if let simsArr = dict["sims"] as? [[String: Any]] {
+                let parsed = simsArr.compactMap { item -> SimCardModel? in
+                    guard let slot = item["slot"] as? Int else { return nil }
+                    let subId = item["subId"] as? Int ?? -1
+                    let carrier = item["carrier"] as? String ?? "سیم \(slot + 1)"
+                    return SimCardModel(slot: slot, subId: subId, carrier: carrier)
+                }
+                if !parsed.isEmpty { sims = parsed }
+            }
+            if let callDict = dict["activeCall"] as? [String: Any] {
+                processCallState(callDict)
+            }
+            if type == "auth_result" {
+                requestFullSync()
+            }
+
+        case "call_state":
+            processCallState(dict)
+
+        case "sms_incoming":
+            let address = dict["address"] as? String ?? "Unknown"
+            let body = dict["body"] as? String ?? ""
+            let ts = (dict["timestamp"] as? Double) ?? (Date().timeIntervalSince1970 * 1000)
+            let dedupKey = "\(address)|\(Int(ts / 2000))|\(body.prefix(24))"
+            guard !recentSmsKeys.contains(dedupKey) else { return }
+            recentSmsKeys.insert(dedupKey)
+
+            let contactName = dict["contactName"] as? String
+            let otp = dict["otp"] as? String
+            let simSlot = dict["simSlot"] as? Int ?? 0
+            let threadId = dict["threadId"] as? String ?? ""
+
+            let newThread = SmsThreadModel(
+                threadId: threadId,
+                address: address,
+                contactName: contactName,
+                lastBody: body,
+                timestamp: ts,
+                unread: true,
+                otp: otp
+            )
+            smsThreads.removeAll { $0.address == address }
+            smsThreads.insert(newThread, at: 0)
+
+            currentThreadMessages.append(
+                SmsMessageModel(
+                    id: dict["id"] as? String ?? UUID().uuidString,
+                    address: address,
+                    body: body,
+                    timestamp: ts,
+                    outgoing: false,
+                    otp: otp
+                )
+            )
+
+            NotificationHelper.shared.showIncomingSmsNotification(
+                senderTitle: contactName ?? address,
+                address: address,
+                body: body,
+                simSlot: simSlot,
+                otp: otp
+            )
+
+        case "sync_data":
+            if let threadsRaw = dict["threads"] as? [[String: Any]] {
+                smsThreads = threadsRaw.map { item in
+                    SmsThreadModel(
+                        threadId: item["threadId"] as? String ?? "",
+                        address: item["address"] as? String ?? "",
+                        contactName: item["contactName"] as? String,
+                        lastBody: item["lastBody"] as? String ?? "",
+                        timestamp: (item["timestamp"] as? Double) ?? 0,
+                        unread: (item["unread"] as? Bool) ?? false,
+                        otp: item["otp"] as? String
+                    )
+                }
+            }
+            if let callsRaw = dict["callLogs"] as? [[String: Any]] {
+                callLogs = callsRaw.map { item in
+                    CallLogModel(
+                        id: item["id"] as? String ?? UUID().uuidString,
+                        number: item["number"] as? String ?? "",
+                        contactName: item["contactName"] as? String,
+                        callType: item["callType"] as? String ?? "other",
+                        timestamp: (item["timestamp"] as? Double) ?? 0,
+                        durationSec: (item["durationSec"] as? Int) ?? 0
+                    )
+                }
+            }
+            if let contactsRaw = dict["contacts"] as? [[String: Any]] {
+                contacts = contactsRaw.compactMap { item in
+                    guard let name = item["name"] as? String,
+                          let number = item["number"] as? String else { return nil }
+                    return ContactModel(name: name, number: number)
+                }
+            }
+
+        case "thread_messages":
+            if let msgsRaw = dict["messages"] as? [[String: Any]] {
+                currentThreadMessages = msgsRaw.map { item in
+                    SmsMessageModel(
+                        id: item["id"] as? String ?? UUID().uuidString,
+                        address: item["address"] as? String ?? "",
+                        body: item["body"] as? String ?? "",
+                        timestamp: (item["timestamp"] as? Double) ?? 0,
+                        outgoing: (item["outgoing"] as? Bool) ?? false,
+                        otp: item["otp"] as? String
+                    )
+                }
+            }
+
+        default:
+            break
+        }
+    }
+
+    private func processCallState(_ dict: [String: Any]) {
+        let state = dict["state"] as? String ?? "idle"
+        let audioOn = dict["audioStream"] as? Bool ?? false
+        let model = ActiveCallModel(
+            callId: dict["callId"] as? String ?? UUID().uuidString,
+            state: state,
+            number: dict["number"] as? String ?? "",
+            contactName: dict["contactName"] as? String,
+            simSlot: dict["simSlot"] as? Int ?? 0,
+            speaker: dict["speaker"] as? Bool ?? false,
+            muted: dict["muted"] as? Bool ?? false,
+            hold: dict["hold"] as? Bool ?? false,
+            audioStream: audioOn
+        )
+
+        activeCall = model
+        callKit.handleRemoteCallState(model)
+
+        if state == "active" && audioOn {
+            voiceEngine.start(useIphoneSpeaker: iphoneSpeakerOn)
+        } else if state == "idle" || state == "ended" || !audioOn {
+            voiceEngine.stop()
+        }
+
+        if state == "ringing" || state == "dialing" || state == "active" {
+            showCallSheet = true
+        } else {
+            showCallSheet = false
+            iphoneSpeakerOn = false
+            if state == "ended" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                    self?.requestFullSync()
+                }
+            }
+        }
+    }
+}

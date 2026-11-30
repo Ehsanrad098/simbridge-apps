@@ -1,0 +1,3 @@
+-keep class io.ktor.** { *; }
+-dontwarn io.ktor.**
+-dontwarn kotlinx.coroutines.**

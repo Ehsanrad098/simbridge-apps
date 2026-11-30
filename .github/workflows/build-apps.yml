@@ -1,0 +1,151 @@
+name: Build & Sign Android APK & iPhone IPA
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    name: Build Android Host (.apk)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Build Signed Debug APK
+        working-directory: android-app
+        run: |
+          gradle assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk ../SimBridge-Android.apk
+
+      - name: Upload SimBridge-Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: SimBridge-Android-APK
+          path: SimBridge-Android.apk
+
+  build-ios:
+    name: Build & Sign iPhone Client (.ipa)
+    runs-on: macos-latest
+    env:
+      IOS_P12_BASE64: ${{ secrets.IOS_P12_BASE64 }}
+      IOS_P12_PASSWORD: ${{ secrets.IOS_P12_PASSWORD }}
+      IOS_PROVISION_BASE64: ${{ secrets.IOS_PROVISION_BASE64 }}
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen &> /dev/null; then
+            brew install xcodegen
+          fi
+
+      - name: Generate Xcode Project
+        working-directory: ios-app
+        run: xcodegen generate
+
+      - name: Compile iOS App (iphoneos Release)
+        working-directory: ios-app
+        run: |
+          xcodebuild \
+            -project SimBridgeClient.xcodeproj \
+            -scheme SimBridgeClient \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+      - name: Ad-Hoc Sign & Optional Certificate Sign (.p12 + .mobileprovision)
+        working-directory: ios-app
+        run: |
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/SimBridgeClient.app Payload/
+
+          # 1) Always apply clean Ad-Hoc Mach-O signature so ESign, Feather, GBox, Sideloadly, and AltStore re-sign cleanly
+          codesign --force --deep --sign - Payload/SimBridgeClient.app
+          zip -r9 ../SimBridge-iOS-ReadyToSign.ipa Payload
+
+          # 2) If user provided a .p12 certificate & .mobileprovision in GitHub Secrets, produce a fully Signed .ipa!
+          if [ -n "$IOS_P12_BASE64" ] && [ -n "$IOS_PROVISION_BASE64" ]; then
+            echo "Signing IPA with provided Apple certificate and provisioning profile..."
+            echo "$IOS_P12_BASE64" | base64 --decode > cert.p12
+            echo "$IOS_PROVISION_BASE64" | base64 --decode > profile.mobileprovision
+
+            KEYCHAIN_PASS="temp_simbridge_kc_pass"
+            security create-keychain -p "$KEYCHAIN_PASS" build.keychain
+            security default-keychain -s build.keychain
+            security unlock-keychain -p "$KEYCHAIN_PASS" build.keychain
+            security set-keychain-settings -t 3600 -u build.keychain
+
+            security import cert.p12 -k build.keychain -P "$IOS_P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" build.keychain
+
+            cp profile.mobileprovision Payload/SimBridgeClient.app/embedded.mobileprovision
+            security cms -D -i profile.mobileprovision > profile.plist
+            /usr/libexec/PlistBuddy -x -c 'Print :Entitlements' profile.plist > entitlements.plist
+
+            CERT_IDENTITY=$(security find-identity -v -p codesigning build.keychain | head -n 1 | awk -F '"' '{print $2}')
+            echo "Found signing identity: $CERT_IDENTITY"
+
+            codesign --force --sign "$CERT_IDENTITY" --entitlements entitlements.plist Payload/SimBridgeClient.app
+            zip -r9 ../SimBridge-iOS-Signed.ipa Payload
+            rm -f cert.p12 profile.mobileprovision profile.plist entitlements.plist
+          fi
+
+      - name: Upload SimBridge-iOS IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: SimBridge-iOS-IPA
+          path: |
+            SimBridge-iOS-ReadyToSign.ipa
+            SimBridge-iOS-Signed.ipa
+          if-no-files-found: warn
+
+  publish-release:
+    name: Publish Direct Download Release for iPhone & Android
+    needs: [ build-android, build-ios ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Built Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create / Update Latest Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.0.0
+          name: "سیم‌بریج نسخه 2.0 — فایل آماده نصب آیفون (.ipa) و اندروید (.apk)"
+          body: |
+            ### دانلود مستقیم روی آیفون و اندروید
+            * **`SimBridge-iOS-ReadyToSign.ipa`**: قابل نصب و ساین مستقیم داخل خود آیفون با برنامه‌های **ESign / Feather / GBox / Scarlet** و یا از طریق کامپیوتر با **Sideloadly / AltStore**.
+            * **`SimBridge-iOS-Signed.ipa`** *(در صورت افزودن گواهی `.p12` و `.mobileprovision`)*: ساین‌شده آماده نصب مستقیم.
+            * **`SimBridge-Android.apk`**: فایل نصبی مستقیم برای گوشی اندروید (اندروید ۸ به بالا بدون نیاز به روت).
+          files: |
+            artifacts/**/*.apk
+            artifacts/**/*.ipa
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

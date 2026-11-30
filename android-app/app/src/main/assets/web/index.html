@@ -1,0 +1,513 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="سیم‌بریج" />
+  <title>سیم‌بریج وب — تماس و پیامک آیفون</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --card: #162033;
+      --card2: #1e293b;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --red: #ef4444;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Tahoma, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+      overflow: hidden;
+    }
+    header {
+      padding: calc(env(safe-area-inset-top, 12px) + 10px) 16px 12px;
+      background: var(--card);
+      border-bottom: 1px solid rgba(255,255,255,0.07);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .badge {
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 99px;
+      background: rgba(239,68,68,0.18);
+      color: #fca5a5;
+    }
+    .badge.ok {
+      background: rgba(34,197,94,0.18);
+      color: #86efac;
+    }
+    main {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px;
+    }
+    .panel { display: none; }
+    .panel.active { display: block; }
+    .card {
+      background: var(--card);
+      border-radius: 16px;
+      padding: 14px;
+      margin-bottom: 12px;
+    }
+    input, textarea, select {
+      width: 100%;
+      background: var(--card2);
+      border: 1px solid rgba(255,255,255,0.12);
+      color: var(--text);
+      padding: 11px 12px;
+      border-radius: 12px;
+      font-size: 15px;
+      font-family: inherit;
+    }
+    button {
+      background: var(--accent);
+      color: #082f49;
+      font-weight: 700;
+      border: none;
+      padding: 11px 16px;
+      border-radius: 12px;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    button.green { background: var(--green); color: #fff; }
+    button.red { background: var(--red); color: #fff; }
+    button.secondary { background: var(--card2); color: var(--text); }
+    .row { display: flex; gap: 8px; align-items: center; }
+    .list-item {
+      background: var(--card);
+      border-radius: 14px;
+      padding: 12px 14px;
+      margin-bottom: 8px;
+      cursor: pointer;
+    }
+    .list-item:active { opacity: 0.8; }
+    .otp-chip {
+      display: inline-block;
+      margin-top: 6px;
+      background: rgba(56,189,248,0.18);
+      color: var(--accent);
+      padding: 4px 10px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .bubble {
+      max-width: 82%;
+      padding: 10px 13px;
+      border-radius: 16px;
+      margin-bottom: 8px;
+      line-height: 1.5;
+      font-size: 14px;
+      word-wrap: break-word;
+    }
+    .bubble.in { background: var(--card2); margin-left: auto; }
+    .bubble.out { background: #0284c7; color: #fff; margin-right: auto; }
+    .keypad {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      direction: ltr;
+      margin-top: 12px;
+    }
+    .key-btn {
+      background: var(--card2);
+      color: var(--text);
+      font-size: 22px;
+      padding: 16px 0;
+      border-radius: 16px;
+    }
+    nav {
+      display: flex;
+      background: var(--card);
+      border-top: 1px solid rgba(255,255,255,0.08);
+      padding: 8px 8px calc(env(safe-area-inset-bottom, 8px) + 6px);
+    }
+    nav button {
+      flex: 1;
+      background: transparent;
+      color: var(--muted);
+      font-size: 13px;
+      padding: 8px 4px;
+    }
+    nav button.active { color: var(--accent); }
+    #callOverlay {
+      position: fixed;
+      inset: 0;
+      background: linear-gradient(180deg, #0f172a 0%, #020617 100%);
+      display: none;
+      flex-direction: column;
+      justify-content: space-between;
+      align-items: center;
+      padding: 64px 24px 48px;
+      z-index: 100;
+      text-align: center;
+    }
+    #callOverlay.visible { display: flex; }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <strong>سیم‌بریج</strong>
+      <div id="subStatus" style="font-size:11px;color:var(--muted)">آماده اتصال به اندروید</div>
+    </div>
+    <span id="connBadge" class="badge">قطع</span>
+  </header>
+
+  <main>
+    <!-- SMS Panel -->
+    <section id="tab-sms" class="panel active">
+      <div id="authCard" class="card">
+        <div style="margin-bottom:8px;font-size:13px;color:var(--muted)">رمز اتصال (PIN نمایش‌داده‌شده در اپ اندروید):</div>
+        <div class="row">
+          <input id="pinInput" type="password" inputmode="numeric" value="1234" placeholder="مثلاً 1234" />
+          <button onclick="connectWs()">اتصال</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="font-weight:700;margin-bottom:8px">ارسال پیامک جدید</div>
+        <div class="row" style="margin-bottom:8px">
+          <input id="newSmsTo" type="tel" placeholder="شماره گیرنده (مثلاً 0912...)" style="direction:ltr" />
+          <select id="simSelect" style="width:125px"><option value="0">سیم ۱</option></select>
+        </div>
+        <div class="row">
+          <input id="newSmsBody" type="text" placeholder="متن پیامک..." />
+          <button onclick="sendQuickSms()">ارسال</button>
+        </div>
+      </div>
+
+      <div id="threadView" class="card" style="display:none">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px">
+          <strong id="threadTitle">گفتگو</strong>
+          <button class="secondary" onclick="closeThread()">بازگشت</button>
+        </div>
+        <div id="threadMessages" style="max-height:46vh;overflow-y:auto;padding:4px"></div>
+        <div class="row" style="margin-top:8px">
+          <input id="replyInput" type="text" placeholder="پاسخ پیامک..." />
+          <button onclick="sendReplySms()">ارسال</button>
+        </div>
+      </div>
+
+      <div id="threadsList"></div>
+    </section>
+
+    <!-- Dialer & Call Logs Panel -->
+    <section id="tab-calls" class="panel">
+      <div class="card">
+        <input id="dialInput" type="tel" placeholder="شماره تماس..." style="font-size:22px;text-align:center;direction:ltr" />
+        <div class="keypad">
+          <button class="key-btn" onclick="pressKey('1')">1</button>
+          <button class="key-btn" onclick="pressKey('2')">2</button>
+          <button class="key-btn" onclick="pressKey('3')">3</button>
+          <button class="key-btn" onclick="pressKey('4')">4</button>
+          <button class="key-btn" onclick="pressKey('5')">5</button>
+          <button class="key-btn" onclick="pressKey('6')">6</button>
+          <button class="key-btn" onclick="pressKey('7')">7</button>
+          <button class="key-btn" onclick="pressKey('8')">8</button>
+          <button class="key-btn" onclick="pressKey('9')">9</button>
+          <button class="key-btn" onclick="pressKey('*')">*</button>
+          <button class="key-btn" onclick="pressKey('0')">0</button>
+          <button class="key-btn" onclick="pressKey('#')">#</button>
+        </div>
+        <div class="row" style="margin-top:12px">
+          <button class="green" style="flex:1;padding:14px" onclick="placeCall()">برقراری تماس با سیم‌کارت اندروید</button>
+          <button class="secondary" onclick="backspaceDial()">⌫</button>
+        </div>
+      </div>
+      <div id="callLogsList"></div>
+    </section>
+
+    <!-- Contacts Panel -->
+    <section id="tab-contacts" class="panel">
+      <input id="contactSearch" type="text" placeholder="جستجوی مخاطب..." oninput="renderContacts()" style="margin-bottom:12px" />
+      <div id="contactsList"></div>
+    </section>
+  </main>
+
+  <nav>
+    <button id="nav-sms" class="active" onclick="switchTab('sms')">پیامک‌ها</button>
+    <button id="nav-calls" onclick="switchTab('calls')">تماس و شماره‌گیر</button>
+    <button id="nav-contacts" onclick="switchTab('contacts')">مخاطبین</button>
+  </nav>
+
+  <!-- Full-screen Incoming / Active Call Overlay -->
+  <div id="callOverlay">
+    <div>
+      <div id="callStateLabel" style="color:var(--accent);font-size:15px;margin-bottom:10px">تماس ورودی...</div>
+      <div id="callerName" style="font-size:28px;font-weight:800">ناشناس</div>
+      <div id="callerNumber" style="font-size:18px;color:var(--muted);direction:ltr;margin-top:6px"></div>
+    </div>
+    <div style="width:100%;max-width:340px">
+      <div class="row" style="justify-content:center;margin-bottom:18px">
+        <button id="btnSpeaker" class="secondary" onclick="toggleSpeaker()">اسپیکر اندروید</button>
+        <button id="btnAudioStream" class="secondary" onclick="toggleAudioStream()">شنود صدای محیطی</button>
+      </div>
+      <div class="row" style="justify-content:space-around">
+        <button id="btnAnswer" class="green" style="padding:16px 32px;border-radius:99px" onclick="sendCallAction('answer')">پاسخ</button>
+        <button class="red" style="padding:16px 32px;border-radius:99px" onclick="sendCallAction('hangup')">قطع تماس</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let ws = null;
+    let state = {
+      threads: [],
+      callLogs: [],
+      contacts: [],
+      activeAddress: null,
+      speaker: false,
+      audioStream: false
+    };
+    let audioCtx = null;
+
+    const savedPin = localStorage.getItem('simbridge_pin');
+    if (savedPin) document.getElementById('pinInput').value = savedPin;
+
+    function switchTab(tab) {
+      document.querySelectorAll('.panel').forEach(el => el.classList.remove('active'));
+      document.querySelectorAll('nav button').forEach(el => el.classList.remove('active'));
+      document.getElementById('tab-' + tab).classList.add('active');
+      document.getElementById('nav-' + tab).classList.add('active');
+    }
+
+    function connectWs() {
+      const pin = document.getElementById('pinInput').value.trim();
+      localStorage.setItem('simbridge_pin', pin);
+      if (ws) { try { ws.close(); } catch (_) {} }
+
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${location.host}/ws?pin=${encodeURIComponent(pin)}`);
+
+      ws.onopen = () => {
+        ws.send(JSON.stringify({ type: 'auth', pin }));
+      };
+
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        handleServerMessage(msg);
+      };
+
+      ws.onclose = () => {
+        const b = document.getElementById('connBadge');
+        b.textContent = 'قطع';
+        b.className = 'badge';
+        document.getElementById('authCard').style.display = 'block';
+      };
+    }
+
+    function handleServerMessage(msg) {
+      if (msg.type === 'auth_result') {
+        if (!msg.ok) {
+          alert(msg.error || 'رمز پین اشتباه است');
+          return;
+        }
+        const b = document.getElementById('connBadge');
+        b.textContent = 'متصل';
+        b.className = 'badge ok';
+        document.getElementById('authCard').style.display = 'none';
+        document.getElementById('subStatus').textContent = `${msg.deviceName || 'Android'} • باتری ${msg.battery}%`;
+        updateSimSelect(msg.sims || []);
+        if (msg.activeCall) updateCallOverlay(msg.activeCall);
+        ws.send(JSON.stringify({ type: 'sync_request', limit: 60, includeContacts: true }));
+      } else if (msg.type === 'sync_data') {
+        state.threads = msg.threads || [];
+        state.callLogs = msg.callLogs || [];
+        state.contacts = msg.contacts || [];
+        renderThreads();
+        renderCallLogs();
+        renderContacts();
+      } else if (msg.type === 'sms_incoming') {
+        state.threads.unshift({
+          threadId: msg.threadId || '',
+          address: msg.address,
+          contactName: msg.contactName,
+          lastBody: msg.body,
+          timestamp: msg.timestamp,
+          otp: msg.otp
+        });
+        renderThreads();
+        if (state.activeAddress === msg.address) openThread(msg.threadId, msg.address, msg.contactName);
+      } else if (msg.type === 'thread_messages') {
+        renderThreadMessages(msg.messages || []);
+      } else if (msg.type === 'call_state') {
+        updateCallOverlay(msg);
+      } else if (msg.type === 'audio_mulaw' && msg.b64) {
+        playMuLawBase64(msg.b64, msg.sampleRate || 8000);
+      }
+    }
+
+    function updateSimSelect(sims) {
+      const sel = document.getElementById('simSelect');
+      if (!sims.length) return;
+      sel.innerHTML = sims.map(s => `<option value="${s.slot}">${s.carrier} (سیم ${s.slot + 1})</option>`).join('');
+    }
+
+    function renderThreads() {
+      const box = document.getElementById('threadsList');
+      box.innerHTML = state.threads.map(t => `
+        <div class="list-item" onclick="openThread('${t.threadId || ''}', '${escapeHtml(t.address)}', '${escapeHtml(t.contactName || '')}')">
+          <div class="row" style="justify-content:space-between">
+            <strong>${escapeHtml(t.contactName || t.address)}</strong>
+            <span style="font-size:11px;color:var(--muted)">${new Date(t.timestamp).toLocaleTimeString('fa-IR', {hour:'2-digit',minute:'2-digit'})}</span>
+          </div>
+          <div style="font-size:13px;color:var(--muted);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(t.lastBody)}</div>
+          ${t.otp ? `<span class="otp-chip" onclick="event.stopPropagation();copyOtp('${t.otp}')">کپی رمز: ${t.otp}</span>` : ''}
+        </div>
+      `).join('');
+    }
+
+    function openThread(threadId, address, name) {
+      state.activeAddress = address;
+      document.getElementById('threadView').style.display = 'block';
+      document.getElementById('threadTitle').textContent = name || address;
+      ws && ws.send(JSON.stringify({ type: 'thread_request', threadId, address }));
+    }
+
+    function closeThread() {
+      state.activeAddress = null;
+      document.getElementById('threadView').style.display = 'none';
+    }
+
+    function renderThreadMessages(messages) {
+      const box = document.getElementById('threadMessages');
+      box.innerHTML = messages.map(m => `
+        <div class="bubble ${m.outgoing ? 'out' : 'in'}">
+          ${escapeHtml(m.body)}
+          ${m.otp ? `<div><span class="otp-chip" onclick="copyOtp('${m.otp}')">کپی رمز: ${m.otp}</span></div>` : ''}
+        </div>
+      `).join('');
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function sendQuickSms() {
+      const address = document.getElementById('newSmsTo').value.trim();
+      const body = document.getElementById('newSmsBody').value.trim();
+      const simSlot = parseInt(document.getElementById('simSelect').value || '0', 10);
+      if (!address || !body || !ws) return;
+      ws.send(JSON.stringify({ type: 'sms_send', address, body, simSlot, tempId: Date.now().toString() }));
+      document.getElementById('newSmsBody').value = '';
+    }
+
+    function sendReplySms() {
+      const body = document.getElementById('replyInput').value.trim();
+      const simSlot = parseInt(document.getElementById('simSelect').value || '0', 10);
+      if (!state.activeAddress || !body || !ws) return;
+      ws.send(JSON.stringify({ type: 'sms_send', address: state.activeAddress, body, simSlot, tempId: Date.now().toString() }));
+      document.getElementById('replyInput').value = '';
+      setTimeout(() => openThread('', state.activeAddress, document.getElementById('threadTitle').textContent), 500);
+    }
+
+    function renderCallLogs() {
+      const labels = { incoming: 'ورودی', outgoing: 'خروجی', missed: 'بی‌پاسخ', rejected: 'رد شده' };
+      document.getElementById('callLogsList').innerHTML = state.callLogs.map(c => `
+        <div class="list-item" onclick="document.getElementById('dialInput').value='${escapeHtml(c.number)}'">
+          <div class="row" style="justify-content:space-between">
+            <strong>${escapeHtml(c.contactName || c.number)}</strong>
+            <span style="font-size:12px;color:var(--muted)">${labels[c.callType] || ''}</span>
+          </div>
+          <div style="font-size:12px;color:var(--muted);direction:ltr;text-align:right">${escapeHtml(c.number)}</div>
+        </div>
+      `).join('');
+    }
+
+    function renderContacts() {
+      const q = document.getElementById('contactSearch').value.trim().toLowerCase();
+      const list = state.contacts.filter(c => !q || c.name.toLowerCase().includes(q) || c.number.includes(q));
+      document.getElementById('contactsList').innerHTML = list.map(c => `
+        <div class="list-item" onclick="switchTab('calls');document.getElementById('dialInput').value='${escapeHtml(c.number)}'">
+          <strong>${escapeHtml(c.name)}</strong>
+          <div style="font-size:12px;color:var(--muted);direction:ltr;text-align:right">${escapeHtml(c.number)}</div>
+        </div>
+      `).join('');
+    }
+
+    function pressKey(k) { document.getElementById('dialInput').value += k; }
+    function backspaceDial() {
+      const el = document.getElementById('dialInput');
+      el.value = el.value.slice(0, -1);
+    }
+    function placeCall() {
+      const number = document.getElementById('dialInput').value.trim();
+      const simSlot = parseInt(document.getElementById('simSelect').value || '0', 10);
+      if (number && ws) ws.send(JSON.stringify({ type: 'dial', number, simSlot }));
+    }
+
+    function updateCallOverlay(call) {
+      const ov = document.getElementById('callOverlay');
+      if (!call || call.state === 'idle' || call.state === 'ended') {
+        ov.classList.remove('visible');
+        return;
+      }
+      ov.classList.add('visible');
+      state.speaker = !!call.speaker;
+      state.audioStream = !!call.audioStream;
+      document.getElementById('callerName').textContent = call.contactName || call.number || 'تماس';
+      document.getElementById('callerNumber').textContent = call.number || '';
+      document.getElementById('callStateLabel').textContent =
+        call.state === 'ringing' ? 'تماس ورودی روی سیم‌کارت اندروید...' :
+        call.state === 'dialing' ? 'در حال شماره‌گیری...' : 'در حال مکالمه';
+      document.getElementById('btnAnswer').style.display = call.state === 'ringing' ? 'inline-block' : 'none';
+    }
+
+    function sendCallAction(action) {
+      ws && ws.send(JSON.stringify({ type: 'call_action', action }));
+    }
+    function toggleSpeaker() {
+      ws && ws.send(JSON.stringify({ type: 'call_action', action: 'speaker', enabled: !state.speaker }));
+    }
+    function toggleAudioStream() {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 8000 });
+      ws && ws.send(JSON.stringify({ type: 'call_action', action: 'audio_stream', enabled: !state.audioStream }));
+    }
+
+    function decodeMuLawByte(uByte) {
+      const u = (~uByte) & 0xff;
+      const sign = u & 0x80;
+      const exp = (u >> 4) & 0x07;
+      const mant = u & 0x0f;
+      let sample = (((mant << 3) + 0x84) << exp) - 0x84;
+      return (sign ? -sample : sample) / 32768;
+    }
+
+    function playMuLawBase64(b64, rate) {
+      if (!audioCtx) return;
+      const bin = atob(b64);
+      const samples = bin.length;
+      const buf = audioCtx.createBuffer(1, samples, rate);
+      const ch = buf.getChannelData(0);
+      for (let i = 0; i < samples; i++) {
+        ch[i] = decodeMuLawByte(bin.charCodeAt(i));
+      }
+      const src = audioCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(audioCtx.destination);
+      src.start();
+    }
+
+    function copyOtp(code) {
+      navigator.clipboard && navigator.clipboard.writeText(code);
+      alert('رمز کپی شد: ' + code);
+    }
+
+    function escapeHtml(str) {
+      return String(str || '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+    }
+
+    connectWs();
+  </script>
+</body>
+</html>
