@@ -90,17 +90,17 @@ object CallAudioEngine {
         )
 
         var activeSourceIdx = 0
-        var recorder = openAudioRecord(candidateSources[activeSourceIdx], minInBuf * 2)
-        while (recorder == null && activeSourceIdx + 1 < candidateSources.size) {
+        var candidateRec = openAudioRecord(candidateSources[activeSourceIdx], minInBuf * 2)
+        while (candidateRec == null && activeSourceIdx + 1 < candidateSources.size) {
             activeSourceIdx++
-            recorder = openAudioRecord(candidateSources[activeSourceIdx], minInBuf * 2)
+            candidateRec = openAudioRecord(candidateSources[activeSourceIdx], minInBuf * 2)
         }
-        if (recorder == null) {
+        val initialRecorder = candidateRec ?: run {
             BridgeEventBus.addLog("خطا: هیچ ورودی میکروفونی باز نشد")
             return false
         }
 
-        attachHardwareDsp(recorder.audioSessionId)
+        attachHardwareDsp(initialRecorder.audioSessionId)
         boostMediaVolumeForCall(context)
 
         val track = createPlaybackTrack(minOutBuf * 2)
@@ -129,7 +129,7 @@ object CallAudioEngine {
         }
 
         captureJob = scope.launch {
-            var currentRec = recorder
+            var currentRec: AudioRecord = initialRecorder
             var sentFrames = 0L
             var consecutiveZeroFrames = 0
             try {

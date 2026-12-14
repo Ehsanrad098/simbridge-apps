@@ -26,10 +26,22 @@ def github_api(method: str, url: str, token: str, payload=None):
         data = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
 
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        raw = resp.read()
-        return json.loads(raw.decode("utf-8")) if raw else {}
+    for attempt in range(4):
+        try:
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                raw = resp.read()
+                return json.loads(raw.decode("utf-8")) if raw else {}
+        except urllib.error.HTTPError as e:
+            if e.code in (400, 429, 500, 502, 503, 504) and attempt < 3:
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise
+        except Exception:
+            if attempt < 3:
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise
 
 
 def collect_project_files():
