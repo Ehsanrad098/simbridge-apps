@@ -12,6 +12,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.InputStream
@@ -19,15 +21,19 @@ import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * High-throughput Bluetooth LE L2CAP Connection-Oriented Channel (CoC) server.
- * Allows real-time bidirectional 8 kHz G.711 μ-law voice streaming (64 kbps)
- * directly between Android and iPhone over pure Bluetooth — even when Wi-Fi is off!
+ * Uses a bounded async outbound channel so L2CAP socket writes never stall CallAudioEngine.
  */
 @SuppressLint("MissingPermission")
 class BleL2capAudioServer {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var serverSocket: BluetoothServerSocket? = null
     private var acceptJob: Job? = null
+    private var writeJob: Job? = null
     private val activeSockets = CopyOnWriteArrayList<BluetoothSocket>()
+    private val outboundQueue = Channel<ByteArray>(
+        capacity = 8,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
 
     @Volatile
     var psm: Int = 0
@@ -47,7 +53,16 @@ class BleL2capAudioServer {
             BridgeEventBus.addLog("کانال صوتی بلوتوث L2CAP آماده شد (PSM=$psm)")
 
             CallAudioEngine.onOutboundMuLawFrame = { mulawFrame ->
-                broadcastFrame(mulawFrame)
+                if (activeSockets.isNotEmpty() && mulawFrame.isNotEmpty()) {
+                    outboundQueue.trySend(mulawFrame)
+                }
+            }
+
+            writeJob = scope.launch {
+                for (frame in outboundQueue) {
+                    if (!isActive) break
+                    writeFrameToSockets(frame)
+                }
             }
 
             acceptJob = scope.launch {
@@ -100,7 +115,7 @@ class BleL2capAudioServer {
         return true
     }
 
-    fun broadcastFrame(mulawBytes: ByteArray) {
+    private fun writeFrameToSockets(mulawBytes: ByteArray) {
         if (activeSockets.isEmpty() || mulawBytes.isEmpty()) return
         val len = mulawBytes.size
         val framed = ByteArray(3 + len)
@@ -126,8 +141,11 @@ class BleL2capAudioServer {
 
     fun stop() {
         CallAudioEngine.onOutboundMuLawFrame = null
+        writeJob?.cancel()
+        writeJob = null
         acceptJob?.cancel()
         acceptJob = null
+        while (outboundQueue.tryReceive().isSuccess) {}
         for (sock in activeSockets) {
             try { sock.close() } catch (_: Exception) {}
         }

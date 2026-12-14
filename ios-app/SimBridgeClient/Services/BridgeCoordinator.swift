@@ -28,6 +28,8 @@ final class BridgeCoordinator: ObservableObject {
     @Published var iphoneSpeakerOn: Bool = false
     @Published var audioRxPackets: Int = 0
     @Published var audioTxPackets: Int = 0
+    @Published var audioDiagnostic: String = "آماده"
+    @Published var isAudioTestActive: Bool = false
 
     // Synced data
     @Published var smsThreads: [SmsThreadModel] = []
@@ -186,6 +188,10 @@ final class BridgeCoordinator: ObservableObject {
         voiceEngine.onStatsChanged = { [weak self] rx, tx in
             self?.audioRxPackets = rx
             self?.audioTxPackets = tx
+        }
+
+        voiceEngine.onDiagnosticChanged = { [weak self] diag in
+            self?.audioDiagnostic = diag
         }
 
         // Inbound μ-law audio from Wi-Fi WebSocket or BLE L2CAP
@@ -409,6 +415,18 @@ final class BridgeCoordinator: ObservableObject {
         ])
     }
 
+    func toggleAudioTest() {
+        isAudioTestActive.toggle()
+        if isAudioTestActive {
+            iphoneSpeakerOn = true
+            voiceEngine.start(useIphoneSpeaker: true, forceRestart: true)
+            sendCommand(["type": "audio_test", "enabled": true])
+        } else {
+            voiceEngine.stop()
+            sendCommand(["type": "audio_test", "enabled": false])
+        }
+    }
+
     // MARK: - Inbound Protocol Handler
 
     private func handleIncomingJson(_ dict: [String: Any], fromBle: Bool) {
@@ -597,8 +615,9 @@ final class BridgeCoordinator: ObservableObject {
         }
 
         if state == "active" && audioOn {
+            isAudioTestActive = false
             voiceEngine.start(useIphoneSpeaker: iphoneSpeakerOn)
-        } else if state == "idle" || state == "ended" || !audioOn {
+        } else if !isAudioTestActive && (state == "idle" || state == "ended" || !audioOn) {
             voiceEngine.stop()
         }
 

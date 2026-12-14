@@ -45,9 +45,9 @@ enum MuLawCodec {
 }
 
 /// Full-duplex voice engine on iPhone:
-/// - Keeps iOS hardware at native 48/44.1 kHz (never forcing 8 kHz on VoiceProcessingIO)
-/// - Captures iPhone / AirPods microphone -> resamples cleanly to 8 kHz μ-law -> Android
-/// - Plays incoming 8 kHz μ-law from Android -> iPhone earpiece / speaker / AirPods
+/// - Uses valid AVAudioSession options (.allowBluetooth without invalid .allowBluetoothA2DP in .voiceChat)
+/// - Keeps playback working even if mic permission or VoiceProcessing is unavailable
+/// - Reports live status diagnostics & RX/TX frame counts
 final class VoiceDuplexEngine {
     static let streamSampleRate: Double = 8000.0
 
@@ -74,6 +74,7 @@ final class VoiceDuplexEngine {
     var isMicMuted: Bool = false
     var onOutboundMuLawFrame: ((Data) -> Void)?
     var onStatsChanged: ((Int, Int) -> Void)?
+    var onDiagnosticChanged: ((String) -> Void)?
 
     private var txCount: Int = 0
     private var rxCount: Int = 0
@@ -95,32 +96,63 @@ final class VoiceDuplexEngine {
         RingtonePlayer.shared.stopRinging()
 
         let session = AVAudioSession.sharedInstance()
-        var opts: AVAudioSession.CategoryOptions = [.allowBluetooth, .allowBluetoothA2DP, .mixWithOthers]
-        if useIphoneSpeaker {
-            opts.insert(.defaultToSpeaker)
+        if session.recordPermission == .undetermined {
+            session.requestRecordPermission { [weak self] granted in
+                if granted {
+                    self?.start(useIphoneSpeaker: useIphoneSpeaker, forceRestart: true)
+                } else {
+                    self?.reportDiag("مجوز میکروفون آیفون تایید نشد")
+                }
+            }
+            return
         }
-        try? session.setCategory(.playAndRecord, mode: .voiceChat, options: opts)
-        try? session.setPreferredIOBufferDuration(0.02)
-        try? session.setActive(true)
-        if useIphoneSpeaker {
+
+        // IMPORTANT: .allowBluetoothA2DP is NOT valid with .voiceChat mode and causes OSStatus -50!
+        let baseOpts: AVAudioSession.CategoryOptions = useIphoneSpeaker
+            ? [.allowBluetooth, .defaultToSpeaker]
+            : [.allowBluetooth]
+
+        var sessionOk = false
+        do {
+            try session.setCategory(.playAndRecord, mode: .voiceChat, options: baseOpts)
+            try session.setPreferredIOBufferDuration(0.02)
+            try session.setActive(true)
+            sessionOk = true
+        } catch {
+            do {
+                try session.setCategory(.playAndRecord, mode: .default, options: baseOpts)
+                try session.setActive(true)
+                sessionOk = true
+            } catch {
+                do {
+                    try session.setCategory(.playAndRecord, options: [.defaultToSpeaker])
+                    try session.setActive(true)
+                    sessionOk = true
+                } catch let lastErr {
+                    reportDiag("خطای سشن صوتی آیفون: \(lastErr.localizedDescription)")
+                }
+            }
+        }
+
+        if sessionOk && useIphoneSpeaker {
             try? session.overrideOutputAudioPort(.speaker)
         }
 
-        // Try with VoiceProcessing first, then fallback without VoiceProcessing
-        if !tryBootAudioEngine(enableVoiceProcessing: true) {
-            if !tryBootAudioEngine(enableVoiceProcessing: false) {
-                try? session.setCategory(.playAndRecord, mode: .default, options: opts)
-                try? session.setActive(true)
-                _ = tryBootAudioEngine(enableVoiceProcessing: false)
-            }
+        // Boot full-duplex (VoiceProcessing -> normal duplex -> playback-only fallback)
+        if tryBootAudioEngine(enableVoiceProcessing: true, includeMic: true) {
+            reportDiag("صدا فعال (میکروفون + اسپیکر + حذف اکو)")
+        } else if tryBootAudioEngine(enableVoiceProcessing: false, includeMic: true) {
+            reportDiag("صدا فعال (میکروفون + اسپیکر)")
+        } else if tryBootPlaybackOnlyEngine() {
+            reportDiag("فقط دریافت صدا فعال شد (خطا در میکروفون آیفون)")
         }
     }
 
-    private func tryBootAudioEngine(enableVoiceProcessing: Bool) -> Bool {
+    private func tryBootAudioEngine(enableVoiceProcessing: Bool, includeMic: Bool) -> Bool {
         let audioEngine = AVAudioEngine()
         let input = audioEngine.inputNode
 
-        if enableVoiceProcessing {
+        if enableVoiceProcessing && includeMic {
             try? input.setVoiceProcessingEnabled(true)
         }
 
@@ -133,10 +165,11 @@ final class VoiceDuplexEngine {
         lastConverterSourceFormat = nil
         converter = nil
 
-        // Pass format: nil so AVAudioEngine picks the node's exact active format (prevents -50 / zero-frame failures)
-        input.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
-            guard let self = self, self.isRunning, !self.isMicMuted, let outFmt = self.targetMicFormat else { return }
-            self.processCapturedTapBuffer(buffer, outFormat: outFmt)
+        if includeMic {
+            input.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+                guard let self = self, self.isRunning, !self.isMicMuted, let outFmt = self.targetMicFormat else { return }
+                self.processCapturedTapBuffer(buffer, outFormat: outFmt)
+            }
         }
 
         audioEngine.prepare()
@@ -149,9 +182,40 @@ final class VoiceDuplexEngine {
             self.rxCount = 0
             self.isRunning = true
             return true
-        } catch {
-            input.removeTap(onBus: 0)
+        } catch let err {
+            if includeMic {
+                input.removeTap(onBus: 0)
+            }
             audioEngine.stop()
+            reportDiag("تلاش صوتی ناموفق (\(err.localizedDescription))")
+            return false
+        }
+    }
+
+    private func tryBootPlaybackOnlyEngine() -> Bool {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .default, options: [])
+        try? session.setActive(true)
+
+        let audioEngine = AVAudioEngine()
+        let player = AVAudioPlayerNode()
+        audioEngine.attach(player)
+        if let playFmt = playbackFormat {
+            audioEngine.connect(player, to: audioEngine.mainMixerNode, format: playFmt)
+        }
+        audioEngine.prepare()
+        do {
+            try audioEngine.start()
+            player.play()
+            self.engine = audioEngine
+            self.playerNode = player
+            self.txCount = 0
+            self.rxCount = 0
+            self.isRunning = true
+            return true
+        } catch let err {
+            audioEngine.stop()
+            reportDiag("خطای کامل موتور صدای آیفون: \(err.localizedDescription)")
             return false
         }
     }
@@ -164,7 +228,6 @@ final class VoiceDuplexEngine {
     func playInboundMuLaw(_ data: Data) {
         guard isRunning, !data.isEmpty, let fmt = playbackFormat, let player = playerNode else { return }
 
-        // Cap queued audio buffers to max 4 (~160ms) so latency never builds up
         bufferCounterLock.lock()
         if queuedPlaybackCount >= 4 {
             bufferCounterLock.unlock()
@@ -196,7 +259,7 @@ final class VoiceDuplexEngine {
         }
 
         rxCount += 1
-        if rxCount == 1 || rxCount % 20 == 0 {
+        if rxCount == 1 || rxCount % 15 == 0 {
             let rx = rxCount
             let tx = txCount
             DispatchQueue.main.async { [weak self] in
@@ -269,7 +332,6 @@ final class VoiceDuplexEngine {
         let count = Int(outBuffer.frameLength)
         guard convError == nil, count > 0, let int16Ptr = outBuffer.int16ChannelData?[0] else { return }
 
-        // Split into 320-byte (40ms) frames matching Android CallAudioEngine
         let chunkSize = 320
         var idx = 0
         while idx < count {
@@ -283,7 +345,7 @@ final class VoiceDuplexEngine {
             idx = end
         }
 
-        if txCount % 25 == 0 {
+        if txCount == 1 || txCount % 15 == 0 {
             let rx = rxCount
             let tx = txCount
             DispatchQueue.main.async { [weak self] in
@@ -313,6 +375,12 @@ final class VoiceDuplexEngine {
         bufferCounterLock.unlock()
         DispatchQueue.main.async { [weak self] in
             self?.onStatsChanged?(0, 0)
+        }
+    }
+
+    private func reportDiag(_ text: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.onDiagnosticChanged?(text)
         }
     }
 }

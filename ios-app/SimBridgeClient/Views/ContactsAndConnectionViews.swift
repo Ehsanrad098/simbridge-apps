@@ -87,6 +87,29 @@ struct ConnectionTabView: View {
                                 .font(.caption.bold())
                                 .foregroundColor(.secondary)
                         }
+
+                        Button {
+                            coordinator.toggleAudioTest()
+                        } label: {
+                            HStack {
+                                Label(
+                                    coordinator.isAudioTestActive ? "توقف تست صدا" : "تست دوطرفه صدا (بدون تماس)",
+                                    systemImage: coordinator.isAudioTestActive ? "stop.circle.fill" : "waveform.and.mic"
+                                )
+                                Spacer()
+                                if coordinator.isAudioTestActive {
+                                    Text("RX:\(coordinator.audioRxPackets) TX:\(coordinator.audioTxPackets)")
+                                        .font(.caption.monospacedDigit())
+                                }
+                            }
+                        }
+                        .foregroundColor(coordinator.isAudioTestActive ? .red : .cyan)
+
+                        if coordinator.isAudioTestActive || coordinator.audioDiagnostic != "آماده" {
+                            Text("وضعیت صدا: \(coordinator.audioDiagnostic)")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
                     }
 
                     if let err = coordinator.lastError {

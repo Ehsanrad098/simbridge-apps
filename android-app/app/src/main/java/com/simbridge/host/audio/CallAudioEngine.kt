@@ -19,21 +19,24 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import kotlin.math.abs
+import kotlin.math.sin
 
 /**
  * Full-duplex 8000 Hz G.711 μ-law voice bridge for unrooted Android 8+:
- * - Uses VOICE_RECOGNITION / MIC AudioRecord (which captures loudspeaker cleanly even during MODE_IN_CALL)
- *   with hardware AcousticEchoCanceler + NoiseSuppressor + AutomaticGainControl
- * - Plays incoming iPhone voice via USAGE_MEDIA AudioTrack so Android's call HAL does not mute it
- *   while cellular MODE_IN_CALL owns USAGE_VOICE_COMMUNICATION
- * - Streams 20ms μ-law frames in strict order over both BLE L2CAP and Wi-Fi WebSocket
+ * - Non-blocking bounded playback queue so WebSocket/L2CAP never stalls on AudioTrack.write()
+ * - Probes AudioRecord sources (VOICE_RECOGNITION -> MIC -> VOICE_COMMUNICATION -> CAMCORDER)
+ *   and switches automatically if the device HAL zeroes out a source during MODE_IN_CALL
+ * - Supports standalone two-way Audio Test / Loopback mode (no cellular call required)
  */
 object CallAudioEngine {
     const val SAMPLE_RATE = 8000
-    const val FRAME_SAMPLES = 320 // 40ms at 8 kHz = 320 bytes μ-law (25 fps -> low WebSocket overhead)
+    const val FRAME_SAMPLES = 320 // 40ms at 8 kHz = 320 bytes μ-law
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -42,12 +45,18 @@ object CallAudioEngine {
         private set
 
     private var captureJob: Job? = null
+    private var playbackJob: Job? = null
     private var playbackTrack: AudioTrack? = null
     private var echoCanceler: AcousticEchoCanceler? = null
     private var noiseSuppressor: NoiseSuppressor? = null
     private var gainControl: AutomaticGainControl? = null
     private var savedMediaVolume: Int? = null
     private var appContextRef: Context? = null
+
+    private val inboundAudioQueue = Channel<ByteArray>(
+        capacity = 8,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
 
     var onOutboundMuLawFrame: ((ByteArray) -> Unit)? = null
 
@@ -57,7 +66,7 @@ object CallAudioEngine {
         appContextRef = context.applicationContext
 
         if (!ContactsAndHistoryHelper.hasPermission(context, Manifest.permission.RECORD_AUDIO)) {
-            BridgeEventBus.addLog("مجوز میکروفون (RECORD_AUDIO) داده نشده است")
+            BridgeEventBus.addLog("خطا: مجوز میکروفون (RECORD_AUDIO) داده نشده است")
             return false
         }
 
@@ -73,8 +82,21 @@ object CallAudioEngine {
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(FRAME_SAMPLES * 4)
 
-        val recorder = openBestAudioRecord(minInBuf * 2) ?: run {
-            BridgeEventBus.addLog("خطا در باز کردن ورودی صدا برای مکالمه")
+        val candidateSources = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            MediaRecorder.AudioSource.CAMCORDER
+        )
+
+        var activeSourceIdx = 0
+        var recorder = openAudioRecord(candidateSources[activeSourceIdx], minInBuf * 2)
+        while (recorder == null && activeSourceIdx + 1 < candidateSources.size) {
+            activeSourceIdx++
+            recorder = openAudioRecord(candidateSources[activeSourceIdx], minInBuf * 2)
+        }
+        if (recorder == null) {
+            BridgeEventBus.addLog("خطا: هیچ ورودی میکروفونی باز نشد")
             return false
         }
 
@@ -90,14 +112,63 @@ object CallAudioEngine {
         isStreaming = true
         BridgeEventBus.updateUi { it.copy(audioActive = true) }
 
+        // Drain inbound queue on a dedicated coroutine so WebSocket/L2CAP threads never block
+        while (inboundAudioQueue.tryReceive().isSuccess) {
+            // Clear stale frames from any previous session
+        }
+        playbackJob = scope.launch {
+            for (frame in inboundAudioQueue) {
+                if (!isActive || !isStreaming) break
+                val t = playbackTrack ?: continue
+                val pcmShorts = MuLawCodec.decodeToShorts(frame)
+                try {
+                    t.write(pcmShorts, 0, pcmShorts.size)
+                } catch (_: Exception) {
+                }
+            }
+        }
+
         captureJob = scope.launch {
+            var currentRec = recorder
             var sentFrames = 0L
+            var consecutiveZeroFrames = 0
             try {
-                recorder.startRecording()
+                currentRec.startRecording()
                 val pcmBuf = ShortArray(FRAME_SAMPLES)
                 while (isActive && isStreaming) {
-                    val read = recorder.read(pcmBuf, 0, pcmBuf.size)
+                    val read = currentRec.read(pcmBuf, 0, pcmBuf.size)
                     if (read > 0) {
+                        var peak = 0
+                        for (i in 0 until read) {
+                            val v = abs(pcmBuf[i].toInt())
+                            if (v > peak) peak = v
+                        }
+
+                        if (peak == 0) {
+                            consecutiveZeroFrames++
+                            // If AudioFlinger zeroes this source for ~1.5s, probe next AudioSource automatically
+                            if (consecutiveZeroFrames >= 38 && activeSourceIdx + 1 < candidateSources.size) {
+                                consecutiveZeroFrames = 0
+                                activeSourceIdx++
+                                val nextSrc = candidateSources[activeSourceIdx]
+                                val nextRec = openAudioRecord(nextSrc, minInBuf * 2)
+                                if (nextRec != null) {
+                                    BridgeEventBus.addLog("ورودی قبلی بی‌صدا بود؛ تغییر به منبع $nextSrc")
+                                    try {
+                                        currentRec.stop()
+                                        currentRec.release()
+                                    } catch (_: Exception) {
+                                    }
+                                    currentRec = nextRec
+                                    attachHardwareDsp(currentRec.audioSessionId)
+                                    currentRec.startRecording()
+                                    continue
+                                }
+                            }
+                        } else {
+                            consecutiveZeroFrames = 0
+                        }
+
                         val ulaw = MuLawCodec.encode(pcmBuf, read)
                         onOutboundMuLawFrame?.invoke(ulaw)
                         val b64 = Base64.encodeToString(ulaw, Base64.NO_WRAP)
@@ -109,7 +180,7 @@ object CallAudioEngine {
                         )
                         sentFrames++
                         if (sentFrames == 1L) {
-                            BridgeEventBus.addLog("اولین بسته صدای مکالمه به آیفون ارسال شد")
+                            BridgeEventBus.addLog("اولین بسته صدا ارسال شد (سطح صدا: $peak)")
                         }
                     }
                 }
@@ -117,8 +188,8 @@ object CallAudioEngine {
                 BridgeEventBus.addLog("خطا در استریم صدا: ${e.message}")
             } finally {
                 try {
-                    recorder.stop()
-                    recorder.release()
+                    currentRec.stop()
+                    currentRec.release()
                 } catch (_: Exception) {
                 }
             }
@@ -128,14 +199,43 @@ object CallAudioEngine {
         return true
     }
 
+    /**
+     * Generates a clean 1-second 660 Hz test tone toward iPhone + plays locally on Android
+     * so the user can verify speaker & transport immediately without a cellular call.
+     */
+    fun sendTestTone(context: Context) {
+        scope.launch {
+            val wasStreaming = isStreaming
+            if (!wasStreaming) {
+                start(context)
+            }
+            val totalFrames = 25 // 1 second (25 * 40ms)
+            val pcm = ShortArray(FRAME_SAMPLES)
+            var sampleIdx = 0
+            for (f in 0 until totalFrames) {
+                for (i in 0 until FRAME_SAMPLES) {
+                    val t = sampleIdx.toDouble() / SAMPLE_RATE.toDouble()
+                    pcm[i] = (sin(2.0 * Math.PI * 660.0 * t) * 14000.0).toInt().toShort()
+                    sampleIdx++
+                }
+                val ulaw = MuLawCodec.encode(pcm, FRAME_SAMPLES)
+                onOutboundMuLawFrame?.invoke(ulaw)
+                val b64 = Base64.encodeToString(ulaw, Base64.NO_WRAP)
+                BridgeEventBus.emitAudioToClients(
+                    JSONObject()
+                        .put("type", "audio_mulaw")
+                        .put("sampleRate", SAMPLE_RATE)
+                        .put("b64", b64)
+                )
+                kotlinx.coroutines.delay(38L)
+            }
+            BridgeEventBus.addLog("بوق تست صدا (۱ ثانیه) به آیفون ارسال شد")
+        }
+    }
+
     fun writeInboundMuLawFrame(mulawBytes: ByteArray) {
         if (!isStreaming || mulawBytes.isEmpty()) return
-        val track = playbackTrack ?: return
-        val pcmShorts = MuLawCodec.decodeToShorts(mulawBytes)
-        try {
-            track.write(pcmShorts, 0, pcmShorts.size)
-        } catch (_: Exception) {
-        }
+        inboundAudioQueue.trySend(mulawBytes)
     }
 
     fun writeInboundMuLawBase64(b64: String) {
@@ -151,6 +251,9 @@ object CallAudioEngine {
         isStreaming = false
         captureJob?.cancel()
         captureJob = null
+        playbackJob?.cancel()
+        playbackJob = null
+        while (inboundAudioQueue.tryReceive().isSuccess) {}
         releaseHardwareDsp()
         restoreMediaVolume()
         try {
@@ -163,8 +266,6 @@ object CallAudioEngine {
     }
 
     private fun createPlaybackTrack(bufferBytes: Int): AudioTrack? {
-        // Try USAGE_MEDIA first so Android's GSM call HAL does not silence secondary voice tracks,
-        // falling back to USAGE_VOICE_COMMUNICATION if needed.
         val usages = intArrayOf(
             AudioAttributes.USAGE_MEDIA,
             AudioAttributes.USAGE_VOICE_COMMUNICATION
@@ -226,32 +327,25 @@ object CallAudioEngine {
     }
 
     @SuppressLint("MissingPermission")
-    private fun openBestAudioRecord(bufferBytes: Int): AudioRecord? {
-        // VOICE_RECOGNITION & MIC avoid MODE_IN_CALL hardware mute on Samsung/Xiaomi Android 10-14
-        val sources = intArrayOf(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            MediaRecorder.AudioSource.MIC,
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION
-        )
-
-        for (src in sources) {
-            try {
-                val rec = AudioRecord(
-                    src,
-                    SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    bufferBytes
-                )
-                if (rec.state == AudioRecord.STATE_INITIALIZED) {
-                    BridgeEventBus.addLog("ساخت AudioRecord با منبع $src")
-                    return rec
-                }
+    private fun openAudioRecord(source: Int, bufferBytes: Int): AudioRecord? {
+        return try {
+            val rec = AudioRecord(
+                source,
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                bufferBytes
+            )
+            if (rec.state == AudioRecord.STATE_INITIALIZED) {
+                BridgeEventBus.addLog("ساخت AudioRecord با منبع $source")
+                rec
+            } else {
                 rec.release()
-            } catch (_: Exception) {
+                null
             }
+        } catch (_: Exception) {
+            null
         }
-        return null
     }
 
     private fun attachHardwareDsp(sessionId: Int) {

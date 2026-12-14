@@ -133,6 +133,10 @@ struct ActiveCallOverlayView: View {
                             .background(Color.green.opacity(0.22))
                             .foregroundColor(.green)
                             .clipShape(Capsule())
+
+                        Text(coordinator.audioDiagnostic)
+                            .font(.caption2)
+                            .foregroundColor(.gray)
                     }
                 }
 

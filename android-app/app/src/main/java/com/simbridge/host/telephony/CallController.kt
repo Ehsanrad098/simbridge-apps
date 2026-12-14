@@ -134,18 +134,21 @@ object CallController {
         val previous = currentState
         currentState = newState
 
-        if (newState == "active" && previous != "active" && answeredRemotely) {
-            // Re-apply speakerphone after Telecom audio routing settles (0ms, 550ms, 1500ms)
-            // and start two-way μ-law audio bridge automatically
-            setSpeakerphone(context, true)
-            CallAudioEngine.start(context)
-            val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-            mainHandler.postDelayed({
-                if (currentState == "active") setSpeakerphone(context, true)
-            }, 550L)
-            mainHandler.postDelayed({
-                if (currentState == "active") setSpeakerphone(context, true)
-            }, 1500L)
+        if (newState == "active" && previous != "active") {
+            val hasConnectedClient = BridgeEventBus.uiState.value.let { it.wifiClients > 0 || it.bleClients > 0 }
+            if (answeredRemotely || hasConnectedClient) {
+                // Re-apply speakerphone after Telecom audio routing settles (0ms, 550ms, 1500ms)
+                // and start two-way μ-law audio bridge automatically
+                setSpeakerphone(context, true)
+                CallAudioEngine.start(context)
+                val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+                mainHandler.postDelayed({
+                    if (currentState == "active") setSpeakerphone(context, true)
+                }, 550L)
+                mainHandler.postDelayed({
+                    if (currentState == "active") setSpeakerphone(context, true)
+                }, 1500L)
+            }
         }
 
         if (newState == "idle") {

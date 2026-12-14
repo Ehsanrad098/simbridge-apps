@@ -163,7 +163,7 @@ final class CallKitManager: NSObject, CXProviderDelegate {
 
     private func configureAudioSession() {
         let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP, .mixWithOthers])
+        try? session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
         try? session.setActive(true)
     }
 }

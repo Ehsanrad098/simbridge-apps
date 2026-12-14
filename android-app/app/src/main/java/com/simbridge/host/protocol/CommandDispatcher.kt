@@ -128,6 +128,19 @@ object CommandDispatcher {
                     .put("messages", ContactsAndHistoryHelper.readThreadMessagesJson(context, threadId, address, limit))
             }
 
+            "audio_test" -> {
+                val enabled = msg.optBoolean("enabled", true)
+                if (enabled) {
+                    CallAudioEngine.sendTestTone(context)
+                } else if (CallController.getCurrentStateJson().optString("state") == "idle") {
+                    CallAudioEngine.stop()
+                }
+                JSONObject()
+                    .put("type", "audio_test_result")
+                    .put("ok", CallAudioEngine.isStreaming)
+                    .put("streaming", CallAudioEngine.isStreaming)
+            }
+
             "audio_mulaw" -> {
                 if (!isBleTransport) {
                     val b64 = msg.optString("b64", "")
